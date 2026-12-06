@@ -198,7 +198,7 @@ export async function fetchSubscriptionTimeline(
 ): Promise<{ timeline: PaymentTimelineEvent[]; subscription: ApiSubscriptionItem }> {
   const url = new URL(`/subscriptions/${subscriptionId}/timeline`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   return handleResponse(res, "Failed to fetch subscription timeline");
 }
@@ -213,7 +213,7 @@ export async function cancelSubscription(
   const url = new URL(`/subscriptions/${subscriptionId}/cancel`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify({ reason }),
   });
   return handleResponse(res, "Failed to cancel subscription");
@@ -230,7 +230,7 @@ export async function refundSubscription(
   const url = new URL(`/subscriptions/${subscriptionId}/refund`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify({ amount, reason, prorated: amount === undefined }),
   });
   return handleResponse(res, "Failed to process refund");
@@ -259,7 +259,7 @@ export async function fetchWebhooks(
   const url = new URL("/webhooks", ORBIT_API_URL);
   url.searchParams.set("merchant_id", merchantId);
   const res = await fetch(url.toString(), {
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   const data = await handleResponse<{ webhooks: WebhookEndpoint[] }>(res, "Failed to fetch webhooks");
   return data.webhooks || [];
@@ -274,7 +274,7 @@ export async function createWebhook(data: {
   const url = new URL("/webhooks", ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify(data),
   });
   const result = await handleResponse<{ webhook: WebhookEndpoint }>(res, "Failed to create webhook");
@@ -293,7 +293,7 @@ export async function updateWebhook(
   const url = new URL(`/webhooks/${id}`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify(data),
   });
   const result = await handleResponse<{ webhook: WebhookEndpoint }>(res, "Failed to update webhook");
@@ -304,7 +304,7 @@ export async function deleteWebhook(id: string): Promise<void> {
   const url = new URL(`/webhooks/${id}`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "DELETE",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   await handleResponse(res, "Failed to delete webhook");
 }
@@ -320,7 +320,7 @@ export async function fetchWebhookDeliveries(
   url.searchParams.set("limit", String(limit));
 
   const res = await fetch(url.toString(), {
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   return handleResponse(res, "Failed to fetch webhook deliveries");
 }
@@ -331,7 +331,7 @@ export async function resendWebhookDelivery(
   const url = new URL(`/webhooks/deliveries/${deliveryId}/resend`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   return handleResponse(res, "Failed to resend webhook delivery");
 }
@@ -344,7 +344,7 @@ export async function sendTestWebhook(data: {
   const url = new URL("/webhooks/test", ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify(data),
   });
   return handleResponse(res, "Failed to trigger test webhook");
