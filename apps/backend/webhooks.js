@@ -29,7 +29,8 @@ const endpointBreaker = new WebhookCircuitBreaker({
 });
 
 const createWebhookSchema = z.object({
-  merchant_id: z.string().uuid("merchant_id must be a valid UUID"),
+  // Optional: the API key identifies the merchant; a supplied value must match it
+  merchant_id: z.string().uuid("merchant_id must be a valid UUID").optional(),
   url: z.string().url("url must be a valid URL"),
   events: z
     .array(z.string())

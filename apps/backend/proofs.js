@@ -327,19 +327,21 @@ function registerProofRoutes(app, { getPrimarySupabase, authenticateMerchant }) 
      * POST /proofs/mrr-attestation (#167)
      * Generates a privacy-shielded cryptographic proof attesting to total active count and MRR bounds.
      */
-    app.post('/proofs/mrr-attestation', async (req, res) => {
+    // Authenticated: an attestation is generated only for the API key's own merchant,
+    // so nobody can probe another merchant's MRR range or obtain a signed proof for it.
+    app.post('/proofs/mrr-attestation', authenticateMerchant, async (req, res) => {
         const parseResult = mrrAttestationSchema.safeParse(req.body || {});
         if (!parseResult.success) {
             return res.status(400).json({ error: parseResult.error.issues[0].message });
         }
+        const suppliedMerchantId = parseResult.data.merchant_id ?? req.body?.merchant_id;
+        if (suppliedMerchantId !== undefined && suppliedMerchantId !== req.merchant.id) {
+            return res.status(403).json({ error: 'merchant_id does not match the authenticated API key' });
+        }
 
         try {
             const supabase = getPrimarySupabase ? getPrimarySupabase(app) : (app.locals.supabase || null);
-            const merchantId = req.merchant?.id || parseResult.data.merchant_id || req.body?.merchant_id;
-
-            if (!merchantId) {
-                return res.status(400).json({ error: 'merchant_id is required' });
-            }
+            const merchantId = req.merchant.id;
 
             const { min_mrr, max_mrr } = parseResult.data;
             const result = await generateMrrAttestation({

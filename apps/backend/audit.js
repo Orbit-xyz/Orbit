@@ -4,7 +4,8 @@ const { z } = require('zod');
  * Audit log schema for query validation
  */
 const getAuditLogsQuerySchema = z.object({
-    merchant_id: z.string().uuid("merchant_id must be a valid UUID"),
+    // Optional: the API key identifies the merchant; a supplied value must match it
+    merchant_id: z.string().uuid("merchant_id must be a valid UUID").optional(),
     action: z.string().optional(),
     resource_type: z.string().optional(),
     start_date: z.string().datetime({ offset: true }).or(z.string().regex(/^\d{4}-\d{2}-\d{2}/)).optional(),

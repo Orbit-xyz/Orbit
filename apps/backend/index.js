@@ -1537,14 +1537,16 @@ app.delete('/api-keys/:id', authenticateMerchant, async (req, res) => {
 // ==========================================
 // ROUTE 7: GET /audit-logs (Compliance & Forensic Audit Trail)
 // ==========================================
-app.get('/audit-logs', async (req, res) => {
+app.get('/audit-logs', authenticateMerchant, async (req, res) => {
     const parseResult = getAuditLogsQuerySchema.safeParse(req.query);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
     }
+    if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
 
     try {
-        const { merchant_id, action, resource_type, start_date, end_date, limit, offset } = parseResult.data;
+        const { action, resource_type, start_date, end_date, limit, offset } = parseResult.data;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1578,11 +1580,14 @@ app.get('/audit-logs', async (req, res) => {
 // ==========================================
 // ROUTE 8: DUNNING MANAGEMENT & RECOVERY
 // ==========================================
-app.post('/dunning/process', async (req, res) => {
+// Scoped to the API key's merchant. Without a merchant filter processDunningRetries
+// would retry every merchant's past-due subscriptions.
+app.post('/dunning/process', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-        const merchant_id = req.body?.merchant_id;
+        const merchant_id = req.merchant.id;
         // Use the merchant's saved dunning workflow when one exists (#190)
         const workflow = await loadDunningWorkflow(supabase, merchant_id);
         const result = await processDunningRetries(supabase, {
@@ -1873,10 +1878,23 @@ app.get('/subscriptions/:id/timeline', authenticateMerchant, async (req, res) =>
 // ==========================================
 // ROUTE 9: WEBHOOK MANAGEMENT & DELIVERY LOGS
 // ==========================================
-app.get('/webhooks', async (req, res) => {
+// Every webhook route is scoped to the API key's merchant. A webhook, delivery or
+// dead letter owned by another merchant is reported as not found.
+const loadOwnedWebhook = async (supabase, webhookId, merchantId) => {
+    const { data, error } = await supabase
+        .from('webhooks')
+        .select('*')
+        .eq('id', webhookId)
+        .eq('merchant_id', merchantId)
+        .maybeSingle();
+    if (error) throw error;
+    return data || null;
+};
+
+app.get('/webhooks', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id } = req.query;
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1893,14 +1911,16 @@ app.get('/webhooks', async (req, res) => {
     }
 });
 
-app.post('/webhooks', async (req, res) => {
+app.post('/webhooks', authenticateMerchant, async (req, res) => {
     const parseResult = createWebhookSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
     }
+    if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
 
     try {
-        const { merchant_id, url, events, signing_secret } = parseResult.data;
+        const { url, events, signing_secret } = parseResult.data;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1938,7 +1958,7 @@ app.post('/webhooks', async (req, res) => {
     }
 });
 
-app.put('/webhooks/:id', async (req, res) => {
+app.put('/webhooks/:id', authenticateMerchant, async (req, res) => {
     const parseResult = updateWebhookSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
@@ -1949,14 +1969,8 @@ app.put('/webhooks/:id', async (req, res) => {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
-        const { data: existing, error: existErr } = await supabase
-            .from('webhooks')
-            .select('*')
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(existErr) || !existing) return res.status(404).json({ error: "Webhook not found" });
-        if (existErr) throw existErr;
+        const existing = await loadOwnedWebhook(supabase, id, req.merchant.id);
+        if (!existing) return res.status(404).json({ error: "Webhook not found" });
 
         const updateData = {};
         if (parseResult.data.url !== undefined) updateData.url = parseResult.data.url;
@@ -1968,6 +1982,7 @@ app.put('/webhooks/:id', async (req, res) => {
             .from('webhooks')
             .update(updateData)
             .eq('id', id)
+            .eq('merchant_id', req.merchant.id)
             .select()
             .single();
 
@@ -1991,25 +2006,20 @@ app.put('/webhooks/:id', async (req, res) => {
     }
 });
 
-app.delete('/webhooks/:id', async (req, res) => {
+app.delete('/webhooks/:id', authenticateMerchant, async (req, res) => {
     try {
         const { id } = req.params;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
-        const { data: existing, error: existErr } = await supabase
-            .from('webhooks')
-            .select('*')
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(existErr) || !existing) return res.status(404).json({ error: "Webhook not found" });
-        if (existErr) throw existErr;
+        const existing = await loadOwnedWebhook(supabase, id, req.merchant.id);
+        if (!existing) return res.status(404).json({ error: "Webhook not found" });
 
         const { error: delErr } = await supabase
             .from('webhooks')
             .delete()
-            .eq('id', id);
+            .eq('id', id)
+            .eq('merchant_id', req.merchant.id);
 
         if (delErr) throw delErr;
 
@@ -2031,10 +2041,11 @@ app.delete('/webhooks/:id', async (req, res) => {
     }
 });
 
-app.get('/webhooks/deliveries', async (req, res) => {
+app.get('/webhooks/deliveries', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id, webhook_id, limit = 50, offset = 0 } = req.query;
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const { webhook_id, limit = 50, offset = 0 } = req.query;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -2063,11 +2074,20 @@ app.get('/webhooks/deliveries', async (req, res) => {
     }
 });
 
-app.post('/webhooks/deliveries/:id/resend', async (req, res) => {
+app.post('/webhooks/deliveries/:id/resend', authenticateMerchant, async (req, res) => {
     try {
         const { id } = req.params;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+
+        const { data: owned, error: ownedErr } = await supabase
+            .from('webhook_deliveries')
+            .select('id')
+            .eq('id', id)
+            .eq('merchant_id', req.merchant.id)
+            .maybeSingle();
+        if (ownedErr) throw ownedErr;
+        if (!owned) return res.status(404).json({ error: "Delivery record not found" });
 
         const updated = await resendWebhookDelivery(supabase, id, app.locals.fetchImpl);
         if (!updated) return res.status(404).json({ error: "Delivery record not found" });
@@ -2080,10 +2100,11 @@ app.post('/webhooks/deliveries/:id/resend', async (req, res) => {
 });
 
 // Webhook dead-letter queue (#229): deliveries that failed every automatic retry
-app.get('/webhooks/dead-letters', async (req, res) => {
+app.get('/webhooks/dead-letters', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id, webhook_id, limit = 50, offset = 0 } = req.query;
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const { webhook_id, limit = 50, offset = 0 } = req.query;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -2109,10 +2130,10 @@ app.get('/webhooks/dead-letters', async (req, res) => {
     }
 });
 
-app.post('/webhooks/dead-letters/:id/replay', async (req, res) => {
+app.post('/webhooks/dead-letters/:id/replay', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const merchantId = req.body?.merchant_id;
-        if (!merchantId) return res.status(400).json({ error: "merchant_id is required" });
+        const merchantId = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -2135,10 +2156,11 @@ app.post('/webhooks/dead-letters/:id/replay', async (req, res) => {
     }
 });
 
-app.post('/webhooks/test', async (req, res) => {
+app.post('/webhooks/test', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id, webhook_id, event_type = "payment.settled" } = req.body || {};
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const { event_type = "payment.settled" } = req.body || {};
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -2175,13 +2197,45 @@ app.post('/webhooks/test', async (req, res) => {
 
 // Rotate without downtime: keep the old secret for in-flight retries and use
 // the new one for all subsequent deliveries.
-app.post('/webhooks/:id/rotate-secret', async (req, res) => {
-    const supabase = getSupabase();
-    if (!supabase) return res.status(500).json({ error: 'Supabase client not initialized' });
-    const secret = generateSigningSecret();
-    const { data, error } = await supabase.from('webhooks').update({ previous_signing_secret: req.body?.signing_secret || null, signing_secret: secret, secret_rotated_at: new Date().toISOString() }).eq('id', req.params.id).select('id,secret_rotated_at').single();
-    if (error) return res.status(500).json({ error: error.message });
-    res.json({ webhook: data, signing_secret: secret });
+// The previous secret is taken from the stored row, never from the request body.
+app.post('/webhooks/:id/rotate-secret', authenticateMerchant, async (req, res) => {
+    try {
+        const supabase = getSupabase();
+        if (!supabase) return res.status(500).json({ error: 'Supabase client not initialized' });
+        const existing = await loadOwnedWebhook(supabase, req.params.id, req.merchant.id);
+        if (!existing) return res.status(404).json({ error: "Webhook not found" });
+
+        const secret = generateSigningSecret();
+        const { data, error } = await supabase
+            .from('webhooks')
+            .update({
+                previous_signing_secret: existing.signing_secret || null,
+                signing_secret: secret,
+                secret_rotated_at: new Date().toISOString(),
+            })
+            .eq('id', existing.id)
+            .eq('merchant_id', req.merchant.id)
+            .select('id,secret_rotated_at')
+            .single();
+        if (error) throw error;
+
+        await writeAuditLog(supabase, {
+            merchantId: req.merchant.id,
+            actorAddress: getActorAddress(req, null),
+            action: 'webhook.rotate_secret',
+            resourceType: 'webhook',
+            resourceId: existing.id,
+            ipAddress: getClientIp(req),
+            changesBefore: null,
+            changesAfter: { secret_rotated_at: data.secret_rotated_at },
+        });
+
+        res.set('Cache-Control', 'no-store');
+        res.json({ webhook: data, signing_secret: secret });
+    } catch (err) {
+        console.error("Error rotating webhook secret:", err);
+        res.status(500).json({ error: err.message });
+    }
 });
 
 /// @route GET /api/verify/invoice/:invoiceId
@@ -2234,10 +2288,13 @@ app.get('/api/verify/invoice/:invoiceId', authenticateMerchant, async (req, res)
     }
 });
 
-app.post('/webhooks/:id/verify', async (req, res) => {
+app.post('/webhooks/:id/verify', authenticateMerchant, async (req, res) => {
     try {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: 'Supabase client not initialized' });
+        if (!(await loadOwnedWebhook(supabase, req.params.id, req.merchant.id))) {
+            return res.status(404).json({ error: "Webhook not found" });
+        }
         const result = await verifyWebhookEndpoint(supabase, {
             webhookId: req.params.id,
             fetchImpl: app.locals.fetchImpl,
@@ -2249,7 +2306,7 @@ app.post('/webhooks/:id/verify', async (req, res) => {
     }
 });
 
-app.post('/webhooks/:id/backfill', async (req, res) => {
+app.post('/webhooks/:id/backfill', authenticateMerchant, async (req, res) => {
     const parseResult = backfillWebhookSchema.safeParse(req.body || {});
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
@@ -2259,6 +2316,10 @@ app.post('/webhooks/:id/backfill', async (req, res) => {
         const { id } = req.params;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+
+        if (!(await loadOwnedWebhook(supabase, id, req.merchant.id))) {
+            return res.status(404).json({ error: "Webhook not found" });
+        }
 
         const { event_types, start_date, end_date } = parseResult.data;
         const result = await replayWebhookEvents(supabase, {
@@ -2280,6 +2341,7 @@ app.post('/webhooks/:id/backfill', async (req, res) => {
             return res.status(404).json({ error: "Webhook not found" });
         }
         console.error("Error executing webhook backfill:", err);
+        res.status(500).json({ error: err.message });
     }
 });
 
