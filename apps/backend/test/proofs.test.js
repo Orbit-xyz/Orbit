@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import request from 'supertest';
+import { makeApiKey, withApiKeyRow } from './helpers.js';
 import app from '../index.js';
 import {
   hashSubscriberLeaf,
@@ -212,11 +213,16 @@ describe('Privacy-Shielded Merkle Proof & MRR Attestation Engine (#167)', () => 
         return mockSupabase;
       });
 
-      app.locals.supabase = mockSupabase;
+      const apiKey = makeApiKey({ merchantId, walletAddress: 'GAMERCHANT' });
+      app.locals.supabase = withApiKeyRow(mockSupabase, apiKey.row);
+
+      // Unauthenticated callers cannot request an attestation
+      expect((await request(app).post('/proofs/mrr-attestation').send({ merchant_id: merchantId })).status).toBe(401);
 
       // 1. Generate proof attestation
       const attestRes = await request(app)
         .post('/proofs/mrr-attestation')
+        .set('Authorization', apiKey.header)
         .send({
           merchant_id: merchantId,
           min_mrr: 100000000,

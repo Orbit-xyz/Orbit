@@ -18,3 +18,20 @@ export const makeApiKey = ({ merchantId, walletAddress, environment = 'test', ..
   };
   return { secret, header: `Bearer ${secret}`, row };
 };
+
+// Wraps a hand-rolled Supabase mock so the API key lookup resolves to `row`.
+// Every other table is delegated to the original mock unchanged.
+export const withApiKeyRow = (supabase, row) => {
+  const keyQuery = {};
+  for (const name of ['select', 'eq', 'update']) keyQuery[name] = () => keyQuery;
+  keyQuery.maybeSingle = async () => ({ data: row, error: null });
+  keyQuery.then = (resolve) => resolve({ data: null, error: null });
+  return new Proxy(supabase, {
+    get(target, prop, receiver) {
+      if (prop === 'from') {
+        return (table) => (table === 'api_keys' ? keyQuery : target.from(table));
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+};
