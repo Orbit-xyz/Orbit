@@ -3,13 +3,18 @@
 import { useState, useEffect } from "react";
 import { Coins, CircleDollarSign, Landmark } from "lucide-react";
 
-interface RateItem {
-  id: string;
+type CurrencyId = "usdc" | "xlm" | "eurc";
+
+interface CurrencyRate {
   change24h: number;
   change24hPercent: number;
 }
 
-const CURRENCIES = [
+interface RateItem extends CurrencyRate {
+  id: CurrencyId;
+}
+
+const CURRENCIES: Array<{ id: CurrencyId; label: string; icon: typeof Coins }> = [
   { id: "usdc", label: "USDC", icon: CircleDollarSign },
   { id: "xlm", label: "XLM", icon: Coins },
   { id: "eurc", label: "EURC", icon: Landmark },
@@ -21,10 +26,13 @@ function emptyRates(): Record<CurrencyId, CurrencyRate> {
   return { usdc: { ...EMPTY_RATE }, xlm: { ...EMPTY_RATE }, eurc: { ...EMPTY_RATE } };
 }
 
+// The component renders a list in CURRENCIES order.
+function toRateItems(rates: Record<CurrencyId, CurrencyRate>): RateItem[] {
+  return CURRENCIES.map((c) => ({ id: c.id, ...rates[c.id] }));
+}
+
 export function CurrencyRateTicker() {
-  const [rates, setRates] = useState<RateItem[]>(
-    CURRENCIES.map((c) => ({ id: c.id, change24h: 0, change24hPercent: 0 }))
-  );
+  const [rates, setRates] = useState<RateItem[]>(() => toRateItems(emptyRates()));
   const [showPopover, setShowPopover] = useState(false);
 
   useEffect(() => {
@@ -41,11 +49,11 @@ export function CurrencyRateTicker() {
           for (const [id, rate] of entries) {
             if (id === "usdc" || id === "xlm" || id === "eurc") next[id] = rate;
           }
-          setRates(next);
+          setRates(toRateItems(next));
         }
       } catch (error) {
         console.error("Failed to fetch currency rates:", error);
-        setRates(emptyRates());
+        setRates(toRateItems(emptyRates()));
       }
     }
 
