@@ -16,6 +16,7 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
         let payload = null;
         let upsertConflict = null;
         let limit = null;
+        let offset = 0;
 
         const matches = (row) => filters.every((f) => f(row));
         const execute = () => {
@@ -47,7 +48,8 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
                 tables[table] = rows.filter((row) => !selected.includes(row));
                 return { data: selected, error: null };
             }
-            return { data: limit === null ? selected : selected.slice(0, limit), error: null };
+            const page = selected.slice(offset);
+            return { data: limit === null ? page : page.slice(0, limit), error: null };
         };
 
         const builder = {
@@ -67,6 +69,7 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
             is: (path, value) => { filters.push((row) => (get(row, path) ?? null) === value); return builder; },
             order: () => builder,
             limit: (n) => { limit = n; return builder; },
+            range: (from, to) => { offset = from; limit = to - from + 1; return builder; },
             maybeSingle: async () => {
                 const { data, error } = execute();
                 if (error) return { data: null, error };
