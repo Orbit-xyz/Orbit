@@ -79,7 +79,6 @@ const buildPlanTransactions = ({ account, address, merchantAddress, amount, inte
   return { approve, createVault };
 };
 
-export async function preflightPlan({ wallet, address, merchantAddress, amount, intervalSeconds, orbitContractId, tokenContractId, rpcUrl, networkPassphrase, billingCycles = 12, minimumXlmBalanceStroops = 1_000_000 }) {
 /**
  * Builds an atomic batch transaction bundling token trustline (if needed), allowance approval,
  * and vault creation into a single transaction invocation (#169).
@@ -187,7 +186,7 @@ export async function submitSponsoredTransaction({
   return { hash: submission.hash, sponsored: false };
 }
 
-export async function preflightPlan({ address, merchantAddress, amount, intervalSeconds, orbitContractId, tokenContractId, rpcUrl, networkPassphrase, billingCycles = 12, minimumXlmBalanceStroops = 1_000_000, baseFee = BASE_FEE }) {
+export async function preflightPlan({ wallet, address, merchantAddress, amount, intervalSeconds, orbitContractId, tokenContractId, rpcUrl, networkPassphrase, billingCycles = 12, minimumXlmBalanceStroops = 1_000_000, baseFee = BASE_FEE }) {
   if (!orbitContractId || !tokenContractId) throw new Error('Missing Orbit or token contract configuration.');
   const server = new rpc.Server(rpcUrl);
   if (wallet?.ensureAccountDeployed) {
@@ -299,8 +298,7 @@ export async function authorizePlan({
   onSubmitted,
   onProgress,
 }) {
-  const details = preflight || await preflightPlan({ address, merchantAddress, amount, intervalSeconds, orbitContractId, tokenContractId, rpcUrl, networkPassphrase, billingCycles, baseFee });
-  const details = preflight || await preflightPlan({ wallet, address, merchantAddress, amount, intervalSeconds, orbitContractId, tokenContractId, rpcUrl, networkPassphrase, billingCycles });
+  const details = preflight || await preflightPlan({ wallet, address, merchantAddress, amount, intervalSeconds, orbitContractId, tokenContractId, rpcUrl, networkPassphrase, billingCycles, baseFee });
   const { server, transactions } = details;
   const approvalHash = await signAndSubmit({ server, transaction: transactions.approve, wallet, address, networkPassphrase, stage: 'approval', onSubmitted, onProgress });
 
