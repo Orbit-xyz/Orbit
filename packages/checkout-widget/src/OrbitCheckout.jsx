@@ -1561,14 +1561,13 @@ customClasses = {},
         );
       }
 
-      // #299 + #368: with a promo or setup fee, initial authorization includes setup fee + first cycle
-      const baseAuthTerms = promoAuthorization(plan, appliedCoupon);
+      // #299 + #368: with a promo, the vault and allowance follow the discounted
+      // schedule; with a setup fee, initial authorization also includes it.
+      const baseAuthTerms = promoAuthorization(planToUse, appliedCoupon);
       const authTerms = {
         ...baseAuthTerms,
         amount: initialAuthAmountWithSetupFee(baseAuthTerms.amount, setupFee),
       };
-      // #299: with a promo, the vault and allowance follow the discounted schedule
-      const authTerms = promoAuthorization(planToUse, appliedCoupon);
       setConfirming(true);
       setConfirmingSeconds(60);
 

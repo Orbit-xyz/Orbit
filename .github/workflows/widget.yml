@@ -1,0 +1,36 @@
+name: Checkout widget CI
+
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - "packages/checkout-widget/**"
+      - ".github/workflows/widget.yml"
+  pull_request:
+    paths:
+      - "packages/checkout-widget/**"
+      - ".github/workflows/widget.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  widget:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/checkout-widget
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: packages/checkout-widget/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: Production build
+        run: npm run build
