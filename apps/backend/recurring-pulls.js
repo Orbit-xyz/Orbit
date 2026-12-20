@@ -11,6 +11,8 @@ const DEFAULTS = {
     transactionTimeoutMs: 5 * 60_000,
     transactionPollIntervalMs: 3_000,
     signerTimeoutMs: 15_000,
+    // Minimum time between two customer-requested retries of one cycle (#490).
+    customerRetryIntervalSeconds: 15 * 60,
 };
 
 const jsonLogger = {
@@ -98,18 +100,70 @@ const createRemoteMerchantSigner = ({
     };
 };
 
+// Columns the worker needs to bill a subscription and to compare its vault with
+// the plan before pulling (#489).
+const PULL_SUBSCRIPTION_COLUMNS = `
+    id, plan_id, customer_wallet_address, next_billing_date, status,
+    coupon_id, promotion_onchain_verified, promotion_discounted_amount,
+    promotion_currency, promotion_expires_at, quoted_rate, last_failure, metadata,
+    plans!inner (
+        id, merchant_id, interval_seconds, usdc_amount, currency, price_amount,
+        merchants!inner ( id, wallet_address )
+    )
+`;
+
+// Statuses a customer-requested retry may bill (#490).
+const RETRYABLE_STATUSES = ['active', 'past_due'];
+
 const createSupabaseStore = (supabase) => ({
+    // One subscription, for a customer-requested retry (#490). Unlike the
+    // scheduled scan this includes past_due subscriptions.
+    async getSubscriptionForPull(subscriptionId) {
+        const { data, error } = await supabase
+            .from('subscriptions')
+            .select(PULL_SUBSCRIPTION_COLUMNS)
+            .eq('id', subscriptionId)
+            .in('status', RETRYABLE_STATUSES)
+            .maybeSingle();
+        if (error) throw error;
+        return data ?? null;
+    },
+
+    async getCycle({ vaultId, billingCycle }) {
+        const { data, error } = await supabase
+            .from('recurring_pull_executions')
+            .select('state, transaction_hash, attempt_count, customer_retry_requested_at')
+            .eq('vault_id', vaultId)
+            .eq('billing_cycle', billingCycle)
+            .maybeSingle();
+        if (error) throw error;
+        return data ?? null;
+    },
+
+    // Atomically turns a failed (or never attempted) cycle into a due retry.
+    // The database enforces the per-cycle customer retry interval and refuses
+    // when the stored transaction hash changed since it was inspected.
+    async rearmFailedCycle({ vaultId, billingCycle, subscriptionId, expectedTransactionHash, clearTransactionHash, minIntervalSeconds }) {
+        const { data, error } = await supabase.rpc('rearm_recurring_pull_cycle', {
+            p_vault_id: vaultId,
+            p_billing_cycle: billingCycle,
+            p_subscription_id: subscriptionId,
+            p_expected_transaction_hash: expectedTransactionHash ?? null,
+            p_clear_transaction_hash: clearTransactionHash === true,
+            p_min_interval_seconds: minIntervalSeconds,
+        });
+        if (error) throw error;
+        const row = Array.isArray(data) ? data[0] : data;
+        return {
+            outcome: row?.outcome ?? 'conflict',
+            retryAfterSeconds: Number(row?.retry_after_seconds ?? 0),
+        };
+    },
+
     async listDueSubscriptions({ now, limit, offset }) {
         const { data, error } = await supabase
             .from('subscriptions')
-            .select(`
-                id, plan_id, customer_wallet_address, next_billing_date, status,
-                coupon_id, promotion_onchain_verified,
-                plans!inner (
-                    id, merchant_id, interval_seconds, usdc_amount, currency, price_amount,
-                    merchants!inner ( id, wallet_address )
-                )
-            `)
+            .select(PULL_SUBSCRIPTION_COLUMNS)
             .eq('status', 'active')
             .lte('next_billing_date', now.toISOString())
             .order('id')
@@ -208,6 +262,12 @@ const createRecurringPullWorker = ({
     waitForTransaction,
     settle,
     fail = async () => {},
+    // #489: optional pre-pull check of the on-chain vault against the plan.
+    // Resolves to { ok, ... } (see vault-terms.compareVaultTerms).
+    verifyVaultTerms = null,
+    onTermsMismatch = async () => {},
+    // #490: reads the on-chain status of a stored transaction hash.
+    getTransactionStatus = null,
     logger = jsonLogger,
     now = () => new Date(),
     options = {},
@@ -244,6 +304,25 @@ const createRecurringPullWorker = ({
         if (sub.coupon_id && !sub.promotion_onchain_verified) {
             logger.warn('recurring_pull.promotion_not_verified', { subscription_id: sub.id });
             return { status: 'blocked' };
+        }
+        if (typeof verifyVaultTerms === 'function') {
+            // Fail closed: an unreadable vault is not billed this run.
+            const comparison = await verifyVaultTerms(sub);
+            if (!comparison?.ok) {
+                logger.warn('recurring_pull.vault_terms_mismatch', {
+                    subscription_id: sub.id,
+                    mismatches: comparison?.mismatches?.map((m) => m.field) ?? [],
+                });
+                try {
+                    if (comparison) await onTermsMismatch({ sub, merchant, comparison });
+                } catch (error) {
+                    logger.error('recurring_pull.terms_mismatch_report_error', {
+                        subscription_id: sub.id,
+                        error: error.message,
+                    });
+                }
+                return { status: 'blocked', reason: 'vault_terms_mismatch', comparison };
+            }
         }
 
         const billingCycle = new Date(sub.next_billing_date);
@@ -414,7 +493,56 @@ const createRecurringPullWorker = ({
         return results;
     };
 
-    return { runOnce };
+    // #490: a customer asked to retry a failed payment. Re-arms only the failed
+    // execution of the current billing cycle, so a cycle is never charged twice:
+    // a stored transaction hash is checked on-chain first; SUCCESS is settled by
+    // polling that hash (no new pull), an unknown outcome is refused.
+    const requestPull = async (subscriptionId, { minIntervalSeconds = opts.customerRetryIntervalSeconds } = {}) => {
+        if (typeof store.getSubscriptionForPull !== 'function' || typeof store.rearmFailedCycle !== 'function') {
+            throw new Error('Recurring pull store does not support customer retries');
+        }
+        const sub = await store.getSubscriptionForPull(subscriptionId);
+        if (!sub) return { status: 'not_found' };
+        const merchant = sub.plans?.merchants;
+        if (!merchant?.wallet_address || !sub.customer_wallet_address || !sub.next_billing_date) {
+            throw new Error(`Subscription ${sub.id} is missing recurring pull data`);
+        }
+        const billingCycle = new Date(sub.next_billing_date);
+        if (!Number.isFinite(billingCycle.getTime())) throw new Error(`Subscription ${sub.id} has an invalid next_billing_date`);
+        const cycleKey = {
+            vaultId: vaultIdFor(sub.customer_wallet_address, merchant.wallet_address),
+            billingCycle: billingCycle.toISOString(),
+        };
+
+        const cycle = await store.getCycle(cycleKey);
+        if (cycle?.state === 'settled') return { status: 'already_settled' };
+        if (cycle && cycle.state !== 'failed') return { status: 'in_progress' };
+
+        let clearTransactionHash = false;
+        const storedHash = cycle?.transaction_hash ?? null;
+        if (storedHash) {
+            if (typeof getTransactionStatus !== 'function') return { status: 'pending', transactionHash: storedHash };
+            const onChain = await getTransactionStatus(storedHash);
+            if (onChain === 'FAILED') clearTransactionHash = true;
+            else if (onChain !== 'SUCCESS') return { status: 'pending', transactionHash: storedHash };
+            // SUCCESS keeps the hash: the claim below polls it and settles without a new pull.
+        }
+
+        const rearm = await store.rearmFailedCycle({
+            ...cycleKey,
+            subscriptionId: sub.id,
+            expectedTransactionHash: storedHash,
+            clearTransactionHash,
+            minIntervalSeconds,
+        });
+        if (rearm.outcome === 'rate_limited') return { status: 'rate_limited', retryAfterSeconds: rearm.retryAfterSeconds };
+        if (rearm.outcome !== 'rearmed') return { status: 'in_progress' };
+
+        logger.info('recurring_pull.customer_retry_requested', { subscription_id: sub.id, billing_cycle: cycleKey.billingCycle });
+        return processSubscription(sub);
+    };
+
+    return { runOnce, requestPull };
 };
 
 const startRecurringPullWorker = (worker, { intervalMs = DEFAULTS.intervalMs, logger = jsonLogger } = {}) => {
@@ -449,6 +577,7 @@ const startRecurringPullWorker = (worker, { intervalMs = DEFAULTS.intervalMs, lo
 
 module.exports = {
     DEFAULT_RETRY_DELAYS_MS,
+    PULL_SUBSCRIPTION_COLUMNS,
     createRemoteMerchantSigner,
     createSupabaseStore,
     createRecurringPullWorker,

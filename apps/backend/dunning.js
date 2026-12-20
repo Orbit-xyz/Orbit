@@ -298,8 +298,36 @@ const processDunningRetries = async (supabase, {
     return { processed: results.length, results };
 };
 
+/**
+ * Projects when a past_due subscription loses access (#490): the dunning run at
+ * which processDunningRetries cancels it, given the current retry_count and
+ * next_dunning_retry_at. Mirrors processDunningRetries exactly: each run bumps
+ * retry_count; the run that reaches the maximum cancels, the others schedule the
+ * next run DUNNING_INTERVAL_DAYS[n] days (or the workflow's day gap) later.
+ * Returns an ISO timestamp, or null when the subscription is not in dunning.
+ */
+const projectDunningCancellation = (sub, { workflowSteps = null } = {}) => {
+    if (!sub || sub.status !== 'past_due' || !sub.next_dunning_retry_at) return null;
+    const hasWorkflow = Array.isArray(workflowSteps) && workflowSteps.length > 0;
+    const maxRetries = hasWorkflow ? workflowSteps.length : MAX_DUNNING_RETRIES;
+    let at = new Date(sub.next_dunning_retry_at);
+    if (!Number.isFinite(at.getTime())) return null;
+    let retryCount = Number(sub.retry_count) || 0;
+    for (let guard = 0; guard <= maxRetries; guard += 1) {
+        const next = retryCount + 1;
+        if (next >= maxRetries) return at.toISOString();
+        const gapDays = hasWorkflow
+            ? workflowSteps[next].day - workflowSteps[next - 1].day
+            : DUNNING_INTERVAL_DAYS[next];
+        at = addDays(at, gapDays);
+        retryCount = next;
+    }
+    return at.toISOString();
+};
+
 module.exports = {
     DUNNING_INTERVAL_DAYS,
+    projectDunningCancellation,
     MAX_DUNNING_RETRIES,
     calculateNextDunningRetry,
     generateRecoveryLink,

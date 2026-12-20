@@ -3,8 +3,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use soroban_sdk::{
+    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
     contract, contractclient, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, Bytes, BytesN, Env, String, Symbol, Vec,
+    Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Vec,
 };
 
 pub mod errors;
@@ -669,6 +670,10 @@ pub enum FeatureKey {
     /// `batch_pause_vaults`. Separate from the subscriber's `is_paused` so that
     /// neither party can lift the other's freeze.
     MerchantFreeze(Address, Address),
+    /// #491: total amount of a token the contract holds on behalf of users
+    /// (escrow holds, milestone and payroll escrows, streams, bounties,
+    /// stakes, pools). The yield strategy never deploys this amount.
+    UserOwedBalance(Address),
 }
 
 // ----------------------------------------------------------------------------
@@ -1121,7 +1126,29 @@ fn store_escrow(
     ids.push_back(next);
     env.storage().persistent().set(&ids_key, &ids);
     extend_key(env, &hold_key, policy.window_seconds);
+    // #491: the pulled amount now sits in this contract on the parties' behalf.
+    add_owed(env, &hold.token, hold.amount);
     next
+}
+
+/// #492: drop a settled hold from its vault's `VaultEscrowIds` list, so the
+/// list only ever names holds that still have money in them.
+fn forget_escrow_id(env: &Env, user: &Address, merchant: &Address, escrow_id: u64) {
+    let ids_key = FeatureKey::VaultEscrowIds(user.clone(), merchant.clone());
+    let Some(ids) = env.storage().persistent().get::<_, Vec<u64>>(&ids_key) else {
+        return;
+    };
+    let mut kept = Vec::new(env);
+    for id in ids.iter() {
+        if id != escrow_id {
+            kept.push_back(id);
+        }
+    }
+    if kept.is_empty() {
+        env.storage().persistent().remove(&ids_key);
+    } else {
+        env.storage().persistent().set(&ids_key, &kept);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1415,6 +1442,79 @@ fn bootstrap_or_require_admin(env: &Env, caller: &Address) {
                 .publish((symbol_short!("admin_set"), caller.clone()), ());
         }
     }
+}
+
+/// #491: require the caller to be the already configured protocol admin.
+/// Unlike `bootstrap_or_require_admin` this never claims an empty admin slot,
+/// so an admin-only entrypoint cannot be used to become the admin.
+fn require_protocol_admin(env: &Env, caller: &Address) {
+    caller.require_auth();
+    match env
+        .storage()
+        .persistent()
+        .get::<_, Address>(&FeatureKey::Admin)
+    {
+        Some(admin) if admin == *caller => (),
+        Some(_) => panic_with_error!(env, OrbitContractError::UnauthorizedAdmin),
+        None => panic_with_error!(env, OrbitContractError::AdminNotConfigured),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// #491: FUNDS OWED TO USERS
+// ----------------------------------------------------------------------------
+//
+// Every feature that keeps tokens in this contract on someone's behalf moves
+// them through `custody_in` / `custody_out` (or calls `add_owed` /
+// `release_owed` next to a `transfer_from` into the contract). The running
+// total per token is what the yield strategy must never deploy.
+
+const USER_OWED_TTL_SECONDS: u64 = MIN_TTL_LEDGERS as u64 * SECONDS_PER_LEDGER;
+
+/// Amount of `token` the contract currently owes to users.
+fn user_owed_balance(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&FeatureKey::UserOwedBalance(token.clone()))
+        .unwrap_or(0)
+}
+
+fn set_user_owed_balance(env: &Env, token: &Address, amount: i128) {
+    let key = FeatureKey::UserOwedBalance(token.clone());
+    env.storage().persistent().set(&key, &amount);
+    extend_feature_key(env, &key, USER_OWED_TTL_SECONDS);
+}
+
+fn add_owed(env: &Env, token: &Address, amount: i128) {
+    if amount <= 0 {
+        return;
+    }
+    let total = user_owed_balance(env, token)
+        .checked_add(amount)
+        .expect("Owed balance overflow");
+    set_user_owed_balance(env, token, total);
+}
+
+/// Saturates at zero so a payout is never blocked by the bookkeeping, e.g.
+/// for funds that entered the contract before this ledger existed.
+fn release_owed(env: &Env, token: &Address, amount: i128) {
+    if amount <= 0 {
+        return;
+    }
+    let total = user_owed_balance(env, token).saturating_sub(amount).max(0);
+    set_user_owed_balance(env, token, total);
+}
+
+/// Moves `amount` from `from` into the contract and records it as owed.
+fn custody_in(env: &Env, token: &Address, from: &Address, amount: i128) {
+    token::Client::new(env, token).transfer(from, env.current_contract_address(), &amount);
+    add_owed(env, token, amount);
+}
+
+/// Pays `amount` of held funds out of the contract to `to`.
+fn custody_out(env: &Env, token: &Address, to: &Address, amount: i128) {
+    release_owed(env, token, amount);
+    token::Client::new(env, token).transfer(&env.current_contract_address(), to, &amount);
 }
 
 // ----------------------------------------------------------------------------
@@ -1918,6 +2018,7 @@ impl OrbitContract {
             &env.current_contract_address(),
             &amount,
         );
+        add_owed(&env, &token, amount);
         extend_feature_key(&env, &key, MIN_TTL_LEDGERS as u64 * SECONDS_PER_LEDGER);
         env.events().publish(
             (Symbol::new(&env, "revenue_deposited"), pool_id),
@@ -1960,11 +2061,7 @@ impl OrbitContract {
         state.pool.undistributed_balance -= amount;
         env.storage().persistent().set(&account_key, &account);
         env.storage().persistent().set(&pool_key, &state);
-        token::Client::new(&env, &state.token).transfer(
-            &env.current_contract_address(),
-            &shareholder,
-            &amount,
-        );
+        custody_out(&env, &state.token, &shareholder, amount);
         extend_feature_key(&env, &pool_key, MIN_TTL_LEDGERS as u64 * SECONDS_PER_LEDGER);
         extend_feature_key(
             &env,
@@ -2055,6 +2152,7 @@ impl OrbitContract {
             &env.current_contract_address(),
             &amount,
         );
+        add_owed(&env, &pool.native_token, amount);
         pool.locked = false;
         env.storage().persistent().set(&key, &pool);
         extend_feature_key(&env, &key, MIN_TTL_LEDGERS as u64 * SECONDS_PER_LEDGER);
@@ -2078,11 +2176,7 @@ impl OrbitContract {
         pool.balance -= amount;
         pool.locked = true;
         env.storage().persistent().set(&key, &pool);
-        token::Client::new(&env, &pool.native_token).transfer(
-            &env.current_contract_address(),
-            &merchant,
-            &amount,
-        );
+        custody_out(&env, &pool.native_token, &merchant, amount);
         pool.locked = false;
         env.storage().persistent().set(&key, &pool);
         env.events().publish(
@@ -2143,11 +2237,7 @@ impl OrbitContract {
             0,
             0,
         );
-        token::Client::new(&env, &pool.native_token).transfer(
-            &env.current_contract_address(),
-            &pool.sponsor,
-            &subsidy_amount,
-        );
+        custody_out(&env, &pool.native_token, &pool.sponsor, subsidy_amount);
 
         pool.locked = false;
         env.storage().persistent().set(&subsidy_key, &pool);
@@ -2952,13 +3042,12 @@ impl OrbitContract {
         env.storage().persistent().remove(&key);
         let refund = (hold.amount / 100) * i128::from(refund_percentage)
             + ((hold.amount % 100) * i128::from(refund_percentage) / 100);
-        let contract = env.current_contract_address();
-        let token = token::Client::new(&env, &hold.token);
+        forget_escrow_id(&env, &hold.user, &hold.merchant, pull_id);
         if refund > 0 {
-            token.transfer(&contract, &hold.user, &refund);
+            custody_out(&env, &hold.token, &hold.user, refund);
         }
         if hold.amount > refund {
-            token.transfer(&contract, &hold.merchant, &(hold.amount - refund));
+            custody_out(&env, &hold.token, &hold.merchant, hold.amount - refund);
         }
     }
 
@@ -2977,11 +3066,8 @@ impl OrbitContract {
             "Escrow window still open"
         );
         env.storage().persistent().remove(&key);
-        token::Client::new(&env, &hold.token).transfer(
-            &env.current_contract_address(),
-            &merchant,
-            &hold.amount,
-        );
+        forget_escrow_id(&env, &hold.user, &hold.merchant, pull_id);
+        custody_out(&env, &hold.token, &merchant, hold.amount);
     }
 
     /// Claims an active dispute after its configured ledger timeout. The
@@ -3010,9 +3096,8 @@ impl OrbitContract {
         );
 
         env.storage().persistent().remove(&key);
-        let contract = env.current_contract_address();
-        let token = token::Client::new(&env, &hold.token);
-        token.transfer(&contract, &caller, &hold.amount);
+        forget_escrow_id(&env, &hold.user, &hold.merchant, escrow_id);
+        custody_out(&env, &hold.token, &caller, hold.amount);
         env.events().publish(
             (Symbol::new(&env, "esc_tout"), escrow_id, caller),
             hold.amount,
@@ -3292,6 +3377,10 @@ impl OrbitContract {
         env.storage().instance().extend_ttl(threshold, extend_to);
     }
 
+    /// Change a vault's amount and interval. #489: both the subscriber and the
+    /// merchant must sign, so a subscriber cannot lower their own price. A
+    /// subscriber who wants different terms on their own uses
+    /// `switch_vault_plan`, which only accepts a plan the merchant published.
     pub fn update_vault_terms(
         env: Env,
         user: Address,
@@ -3300,6 +3389,7 @@ impl OrbitContract {
         new_interval_seconds: u64,
     ) {
         user.require_auth();
+        merchant.require_auth();
         assert!(new_amount > 0, "new_amount must be positive");
         assert!(
             new_interval_seconds > 0,
@@ -3318,6 +3408,47 @@ impl OrbitContract {
         );
 
         let (threshold, extend_to) = calculate_ttl_params(new_interval_seconds);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, threshold, extend_to);
+        env.storage().instance().extend_ttl(threshold, extend_to);
+    }
+
+    /// #489: subscriber-only switch to another plan the merchant published in
+    /// the on-chain catalog (`register_plan`). The plan must be active, belong
+    /// to the vault's merchant and use the vault's token, so the subscriber can
+    /// only pick terms the merchant already offers. The billing cycle is not
+    /// reset, so switching cannot be used to push the next pull back.
+    pub fn switch_vault_plan(env: Env, user: Address, plan_id: String) {
+        user.require_auth();
+
+        let plan: PlanData = env
+            .storage()
+            .persistent()
+            .get(&PlanKey {
+                plan_id: plan_id.clone(),
+            })
+            .expect("Plan does not exist");
+        assert!(plan.is_active, "Plan is not active");
+
+        let key = vault_key(&user, &plan.merchant);
+        let mut vault = load_vault(&env, &key).expect("Vault does not exist");
+        assert!(vault.token == plan.token, "Plan uses a different token");
+
+        vault.amount_per_interval = plan.amount_per_interval;
+        vault.interval_seconds = plan.interval_seconds;
+        save_vault(&env, &key, &vault);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "vault_plan_switched"),
+                user,
+                plan.merchant.clone(),
+            ),
+            (plan_id, plan.amount_per_interval, plan.interval_seconds),
+        );
+
+        let (threshold, extend_to) = calculate_ttl_params(plan.interval_seconds);
         env.storage()
             .persistent()
             .extend_ttl(&key, threshold, extend_to);
@@ -4109,6 +4240,7 @@ impl OrbitContract {
             &env.current_contract_address(),
             &deposit_amount,
         );
+        add_owed(&env, &token, deposit_amount);
         let key = StreamKey { id: stream_id };
         env.storage().persistent().set(
             &key,
@@ -4145,11 +4277,7 @@ impl OrbitContract {
             .amount_withdrawn
             .checked_add(amount)
             .expect("Withdrawn amount overflow");
-        token::Client::new(&env, &stream.token).transfer(
-            &env.current_contract_address(),
-            &stream.recipient,
-            &amount,
-        );
+        custody_out(&env, &stream.token, &stream.recipient, amount);
         env.storage().persistent().set(&key, &stream);
     }
 
@@ -4165,20 +4293,11 @@ impl OrbitContract {
         let vested = Self::vested_amount(&env, &stream);
         let recipient_amount = vested - stream.amount_withdrawn;
         let sender_amount = stream.deposit_amount - vested;
-        let token_client = token::Client::new(&env, &stream.token);
         if recipient_amount > 0 {
-            token_client.transfer(
-                &env.current_contract_address(),
-                &stream.recipient,
-                &recipient_amount,
-            );
+            custody_out(&env, &stream.token, &stream.recipient, recipient_amount);
         }
         if sender_amount > 0 {
-            token_client.transfer(
-                &env.current_contract_address(),
-                &stream.sender,
-                &sender_amount,
-            );
+            custody_out(&env, &stream.token, &stream.sender, sender_amount);
         }
         env.storage().persistent().remove(&key);
     }
@@ -4584,11 +4703,7 @@ impl OrbitContract {
             &DataKey::NextBountyId,
             &(id.checked_add(1).expect("bounty id overflow")),
         );
-        token::Client::new(&env, &token).transfer(
-            &creator,
-            env.current_contract_address(),
-            &amount,
-        );
+        custody_in(&env, &token, &creator, amount);
         let bounty = CompetitiveBounty {
             creator: creator.clone(),
             token,
@@ -4699,11 +4814,7 @@ impl OrbitContract {
         bounty.claimed_by = Some(claimant.clone());
         env.storage().persistent().set(&key, &bounty);
         env.storage().persistent().remove(&claim_key);
-        token::Client::new(&env, &bounty.token).transfer(
-            &env.current_contract_address(),
-            &claimant,
-            &bounty.amount,
-        );
+        custody_out(&env, &bounty.token, &claimant, bounty.amount);
         env.events().publish(
             (Symbol::new(&env, "bounty_claimed"), bounty_id),
             (claimant, bounty.amount),
@@ -4729,11 +4840,7 @@ impl OrbitContract {
         );
         bounty.cancelled = true;
         env.storage().persistent().set(&key, &bounty);
-        token::Client::new(&env, &bounty.token).transfer(
-            &env.current_contract_address(),
-            &bounty.creator,
-            &bounty.amount,
-        );
+        custody_out(&env, &bounty.token, &bounty.creator, bounty.amount);
     }
 
     pub fn get_bounty(env: Env, bounty_id: u64) -> Option<CompetitiveBounty> {
@@ -4801,11 +4908,7 @@ impl OrbitContract {
             &DataKey::NextMilestoneProjectId,
             &id.checked_add(1).expect("project id overflow"),
         );
-        token::Client::new(&env, &token).transfer(
-            &merchant,
-            env.current_contract_address(),
-            &total,
-        );
+        custody_in(&env, &token, &merchant, total);
         let project = MilestoneProject {
             id,
             merchant: merchant.clone(),
@@ -4949,11 +5052,7 @@ impl OrbitContract {
             "escrow budget exceeded"
         );
         env.storage().persistent().set(&key, &project);
-        token::Client::new(&env, &project.token).transfer(
-            &env.current_contract_address(),
-            &project.contractor,
-            &amount,
-        );
+        custody_out(&env, &project.token, &project.contractor, amount);
         env.events().publish(
             (
                 Symbol::new(&env, "milestone_released"),
@@ -5008,6 +5107,7 @@ impl OrbitContract {
             &env.current_contract_address(),
             &amount,
         );
+        add_owed(&env, &token, amount);
 
         let escrow = PayrollEscrow {
             id,
@@ -5047,11 +5147,7 @@ impl OrbitContract {
         escrow.claimed_amount += amount;
         save_payroll_escrow(&env, &escrow);
 
-        token::Client::new(&env, &escrow.token).transfer(
-            &env.current_contract_address(),
-            &recipient,
-            &amount,
-        );
+        custody_out(&env, &escrow.token, &recipient, amount);
 
         env.events().publish(
             (
@@ -5083,11 +5179,7 @@ impl OrbitContract {
         escrow.reclaimed = true;
         save_payroll_escrow(&env, &escrow);
 
-        token::Client::new(&env, &escrow.token).transfer(
-            &env.current_contract_address(),
-            &sender,
-            &unclaimed,
-        );
+        custody_out(&env, &escrow.token, &sender, unclaimed);
 
         env.events().publish(
             (
@@ -5119,11 +5211,7 @@ impl OrbitContract {
         batch.reclaimed = true;
         save_payroll_escrow(&env, &batch);
 
-        token::Client::new(&env, &batch.token).transfer(
-            &env.current_contract_address(),
-            &sender,
-            &unclaimed,
-        );
+        custody_out(&env, &batch.token, &sender, unclaimed);
 
         env.events().publish(
             (
@@ -5182,6 +5270,7 @@ impl OrbitContract {
             &env.current_contract_address(),
             &total_amount,
         );
+        add_owed(&env, &token, total_amount);
 
         let payroll = MerklePayrollData {
             sender: sender.clone(),
@@ -5251,11 +5340,7 @@ impl OrbitContract {
             .persistent()
             .extend_ttl(&claimed_key, threshold, extend_to);
 
-        token::Client::new(&env, &payroll.token).transfer(
-            &env.current_contract_address(),
-            &recipient,
-            &amount,
-        );
+        custody_out(&env, &payroll.token, &recipient, amount);
 
         env.events().publish(
             (
@@ -5284,11 +5369,7 @@ impl OrbitContract {
         payroll.claimed_amount = payroll.total_deposited;
         save_merkle_payroll(&env, claim_id, &payroll);
 
-        token::Client::new(&env, &payroll.token).transfer(
-            &env.current_contract_address(),
-            &sender,
-            &unclaimed,
-        );
+        custody_out(&env, &payroll.token, &sender, unclaimed);
 
         env.events().publish(
             (
@@ -5586,9 +5667,10 @@ impl OrbitContract {
     // YIELD-BEARING COLLATERAL STRATEGY (#176)
     // --------------------------------------------------------------------
 
-    /// Configure an automated yield strategy for idle contract escrow. When
-    /// escrow balances exceed the `liquidity_buffer`, excess tokens are
-    /// automatically deployed to the approved lending pool to generate yield.
+    /// Configure the yield strategy for idle contract funds. Only the protocol
+    /// admin may call it (#491). The pool and token cannot change while funds
+    /// are deployed; unwind first with `emergency_unwind_yield` or redeem them.
+    /// Changing only the liquidity buffer keeps the deployed total.
     pub fn configure_yield_strategy(
         env: Env,
         admin: Address,
@@ -5596,18 +5678,31 @@ impl OrbitContract {
         token: Address,
         liquidity_buffer: i128,
     ) {
-        admin.require_auth();
+        require_protocol_admin(&env, &admin);
         assert!(
             liquidity_buffer >= 0,
             "Liquidity buffer must be non-negative"
         );
 
         let key = FeatureKey::YieldStrategy;
+        let total_deployed = match env
+            .storage()
+            .persistent()
+            .get::<_, YieldStrategyConfig>(&key)
+        {
+            Some(existing) if existing.total_deployed > 0 => {
+                if existing.yield_pool.as_ref() != Some(&yield_pool) || existing.token != token {
+                    panic_with_error!(&env, OrbitContractError::YieldPositionOpen);
+                }
+                existing.total_deployed
+            }
+            _ => 0,
+        };
         let config = YieldStrategyConfig {
             yield_pool: Some(yield_pool.clone()),
             token: token.clone(),
             liquidity_buffer,
-            total_deployed: 0,
+            total_deployed,
         };
         env.storage().persistent().set(&key, &config);
         extend_feature_key(&env, &key, MIN_TTL_LEDGERS as u64 * SECONDS_PER_LEDGER);
@@ -5618,10 +5713,17 @@ impl OrbitContract {
         );
     }
 
-    /// Deploy excess idle capital to the configured yield market. This checks
-    /// the contract's token balance against the liquidity buffer and supplies
-    /// the surplus to the lending pool to earn passive interest.
-    pub fn deploy_idle_capital(env: Env, token: Address) {
+    /// Supply idle capital to the configured lending pool. Admin only (#491).
+    ///
+    /// Idle means the contract balance minus everything it owes to users
+    /// (`get_user_owed_balance`) minus the liquidity buffer; escrow holds,
+    /// milestone and payroll escrows, streams, bounties and stakes are never
+    /// deployed. The contract authorizes exactly one `transfer` of that amount
+    /// to the pool and checks its own balance afterwards instead of trusting
+    /// the pool.
+    pub fn deploy_idle_capital(env: Env, admin: Address, token: Address) {
+        require_protocol_admin(&env, &admin);
+        assert_not_paused(&env);
         let key = FeatureKey::YieldStrategy;
         let mut config: YieldStrategyConfig = env
             .storage()
@@ -5630,22 +5732,37 @@ impl OrbitContract {
             .expect("Yield strategy not configured");
         assert!(config.token == token, "Wrong token for yield strategy");
 
-        let pool_address = config
-            .yield_pool
-            .as_ref()
-            .expect("No yield pool configured");
-        let contract_addr = env.current_contract_address();
+        let pool = config.yield_pool.clone().expect("No yield pool configured");
+        let contract = env.current_contract_address();
         let token_client = token::Client::new(&env, &token);
-        let current_balance = token_client.balance(&contract_addr);
+        let before = token_client.balance(&contract);
+        let reserved = user_owed_balance(&env, &token)
+            .checked_add(config.liquidity_buffer)
+            .expect("Reserved balance overflow");
+        let deployable = before.saturating_sub(reserved);
+        if deployable <= 0 {
+            panic_with_error!(&env, OrbitContractError::NoIdleCapital);
+        }
 
-        let deployable = current_balance
-            .checked_sub(config.liquidity_buffer)
-            .unwrap_or(0);
-        assert!(deployable > 0, "No excess capital to deploy");
+        // The pool pulls the tokens itself; allow that one transfer and nothing
+        // else, so a hostile pool cannot take more than `deployable`.
+        env.authorize_as_current_contract(soroban_sdk::vec![
+            &env,
+            InvokerContractAuthEntry::Contract(SubContractInvocation {
+                context: ContractContext {
+                    contract: token.clone(),
+                    fn_name: Symbol::new(&env, "transfer"),
+                    args: (contract.clone(), pool.clone(), deployable).into_val(&env),
+                },
+                sub_invocations: Vec::new(&env),
+            }),
+        ]);
+        LendingPoolClient::new(&env, &pool).supply(&token, &deployable, &contract);
 
-        // Supply tokens to the lending pool
-        let pool_client = LendingPoolClient::new(&env, pool_address);
-        pool_client.supply(&token, &deployable, &contract_addr);
+        let after = token_client.balance(&contract);
+        if before.checked_sub(after) != Some(deployable) {
+            panic_with_error!(&env, OrbitContractError::YieldPoolMisbehaved);
+        }
 
         config.total_deployed = config
             .total_deployed
@@ -5660,10 +5777,11 @@ impl OrbitContract {
         );
     }
 
-    /// Redeem principal plus accrued interest from the yield market. This is
-    /// called when merchants withdraw funds or escrow is released, ensuring
-    /// available liquidity while capturing the earned yield.
-    pub fn redeem_yield_principal(env: Env, token: Address, amount: i128) {
+    /// Redeem principal plus accrued interest from the lending pool. Admin
+    /// only (#491). The amount received is measured from the contract's own
+    /// balance; the pool's return value is ignored.
+    pub fn redeem_yield_principal(env: Env, admin: Address, token: Address, amount: i128) {
+        require_protocol_admin(&env, &admin);
         assert!(amount > 0, "Redemption amount must be positive");
 
         let key = FeatureKey::YieldStrategy;
@@ -5674,36 +5792,38 @@ impl OrbitContract {
             .expect("Yield strategy not configured");
         assert!(config.token == token, "Wrong token for yield strategy");
 
-        let pool_address = config
-            .yield_pool
-            .as_ref()
-            .expect("No yield pool configured");
-        let contract_addr = env.current_contract_address();
+        let pool = config.yield_pool.clone().expect("No yield pool configured");
+        let contract = env.current_contract_address();
+        let token_client = token::Client::new(&env, &token);
+        let before = token_client.balance(&contract);
+        LendingPoolClient::new(&env, &pool).withdraw(&token, &amount, &contract);
+        let received = token_client.balance(&contract).saturating_sub(before);
+        if received < amount {
+            panic_with_error!(&env, OrbitContractError::YieldPoolMisbehaved);
+        }
 
-        // Withdraw from the lending pool (principal + interest)
-        let pool_client = LendingPoolClient::new(&env, pool_address);
-        let redeemed = pool_client.withdraw(&token, &amount, &contract_addr);
-        assert!(redeemed >= amount, "Insufficient yield pool liquidity");
-
-        config.total_deployed = config
-            .total_deployed
-            .checked_sub(amount.min(config.total_deployed))
-            .unwrap_or(0);
+        let principal = amount.min(config.total_deployed);
+        config.total_deployed -= principal;
         env.storage().persistent().set(&key, &config);
         extend_feature_key(&env, &key, MIN_TTL_LEDGERS as u64 * SECONDS_PER_LEDGER);
 
-        let yield_earned = redeemed.saturating_sub(amount);
+        let yield_earned = received - principal;
         env.events().publish(
             (Symbol::new(&env, "principal_redeemed"), token),
-            (amount, redeemed, yield_earned),
+            (principal, received, yield_earned),
         );
     }
 
-    /// Emergency unwind: immediately withdraw all deployed funds from the yield
-    /// market back to the base contract. This is admin-guarded and used when
-    /// market utilization spikes or safety concerns require immediate liquidity.
+    /// Emergency unwind: withdraw everything the pool says it holds for this
+    /// contract and close the position. Admin only (#491).
+    ///
+    /// The pool is not trusted: the recovered amount is measured from the
+    /// contract's balance, and a pool that reverts or pays back less does not
+    /// block the unwind. Any loss is reported as `shortfall` in the
+    /// `emergency_yield_unwind` event. Afterwards `total_deployed` is zero, so
+    /// the admin may point the strategy at a different pool.
     pub fn emergency_unwind_yield(env: Env, admin: Address) {
-        admin.require_auth();
+        require_protocol_admin(&env, &admin);
 
         let key = FeatureKey::YieldStrategy;
         let mut config: YieldStrategyConfig = env
@@ -5712,26 +5832,40 @@ impl OrbitContract {
             .get(&key)
             .expect("Yield strategy not configured");
 
-        let pool_address = config
-            .yield_pool
-            .as_ref()
-            .expect("No yield pool configured");
-        let contract_addr = env.current_contract_address();
-        let pool = LendingPoolClient::new(&env, pool_address);
+        let pool_address = config.yield_pool.clone().expect("No yield pool configured");
+        let contract = env.current_contract_address();
+        let pool = LendingPoolClient::new(&env, &pool_address);
+        let token_client = token::Client::new(&env, &config.token);
 
-        // Query the contract's balance in the lending pool
-        let pool_balance = pool.balance_of(&config.token, &contract_addr);
-        if pool_balance > 0 {
-            let recovered = pool.withdraw(&config.token, &pool_balance, &contract_addr);
-
-            config.total_deployed = 0;
-            env.storage().persistent().set(&key, &config);
-
-            env.events().publish(
-                (Symbol::new(&env, "emergency_yield_unwind"), admin),
-                (config.token, recovered),
-            );
+        let reported = match pool.try_balance_of(&config.token, &contract) {
+            Ok(Ok(balance)) => balance,
+            _ => config.total_deployed,
+        };
+        let before = token_client.balance(&contract);
+        if reported > 0 {
+            // A failed withdrawal is rolled back and treated as nothing recovered.
+            let _ = pool.try_withdraw(&config.token, &reported, &contract);
         }
+        let recovered = token_client
+            .balance(&contract)
+            .saturating_sub(before)
+            .max(0);
+        let shortfall = config.total_deployed.saturating_sub(recovered).max(0);
+
+        config.total_deployed = 0;
+        env.storage().persistent().set(&key, &config);
+        extend_feature_key(&env, &key, MIN_TTL_LEDGERS as u64 * SECONDS_PER_LEDGER);
+
+        env.events().publish(
+            (Symbol::new(&env, "emergency_yield_unwind"), admin),
+            (config.token, recovered, shortfall),
+        );
+    }
+
+    /// #491: amount of `token` the contract holds on behalf of users and will
+    /// never deploy to the yield pool. No authorization required.
+    pub fn get_user_owed_balance(env: Env, token: Address) -> i128 {
+        user_owed_balance(&env, &token)
     }
 
     /// Read the current yield strategy configuration. No authorization required.
@@ -5901,8 +6035,7 @@ impl OrbitContract {
             .timestamp()
             .checked_add(lock_duration_seconds)
             .expect("Lock end overflow");
-        let contract = env.current_contract_address();
-        token::Client::new(&env, &token).transfer(&user, &contract, &amount);
+        custody_in(&env, &token, &user, amount);
         env.storage().persistent().set(
             &key,
             &LoyaltyStake {
@@ -5934,8 +6067,7 @@ impl OrbitContract {
             "Loyalty tokens are still locked"
         );
         env.storage().persistent().remove(&key);
-        let contract = env.current_contract_address();
-        token::Client::new(&env, &stake.token).transfer(&contract, &user, &stake.amount);
+        custody_out(&env, &stake.token, &user, stake.amount);
         env.events().publish(
             (Symbol::new(&env, "loyalty_unstaked"), user),
             (stake.token, stake.amount),
@@ -6432,8 +6564,18 @@ impl OrbitContract {
     }
 
     /// Escape hatch: once the pause has lasted longer than the safety window,
-    /// a vault owner may cancel the vault and reclaim every pending escrow hold
-    /// without waiting for the admin or the merchant.
+    /// a vault owner may cancel the vault and take back every pending escrow
+    /// hold without waiting for the admin or the merchant.
+    ///
+    /// #492: only holds that are paid out here are deleted. A disputed hold
+    /// keeps its record and its id in `VaultEscrowIds`, so the arbitrator can
+    /// still `resolve_pull_dispute` it and either party can still
+    /// `claim_expired_dispute` it once the dispute timeout passes, whether or
+    /// not the protocol is still paused. A long pause does not release
+    /// disputed money by itself: the dispute timeout the parties agreed to in
+    /// `configure_escrow` already bounds how long it can stay locked, and the
+    /// arbitrator path never depends on the protocol admin. The holds left
+    /// open are listed in the `pause_reclaim_holds_open` event.
     pub fn reclaim_paused_vault(env: Env, user: Address, merchant: Address) {
         user.require_auth();
         let state = load_pause_state(&env);
@@ -6454,29 +6596,59 @@ impl OrbitContract {
             .persistent()
             .get(&ids_key)
             .unwrap_or_else(|| Vec::new(&env));
+        let has_vault = env.storage().persistent().has(&vault_key(&user, &merchant))
+            || env
+                .storage()
+                .persistent()
+                .has(&MeteredVaultKey::Vault(user.clone(), merchant.clone()));
+        assert!(has_vault || !ids.is_empty(), "Vault does not exist");
+        let mut left_open: Vec<u64> = Vec::new(&env);
         for id in ids.iter() {
             let hold_key = SubscriptionKey::Escrow(id);
-            if let Some(hold) = env.storage().persistent().get::<_, EscrowHold>(&hold_key) {
-                if hold.user == user
-                    && hold.merchant == merchant
-                    && !hold.disputed
-                    && hold.amount > 0
-                {
-                    token::Client::new(&env, &hold.token).transfer(
-                        &env.current_contract_address(),
-                        &user,
-                        &hold.amount,
-                    );
-                    env.events().publish(
-                        (Symbol::new(&env, "pause_reclaim"), user.clone(), id),
-                        hold.amount,
-                    );
-                }
-                env.storage().persistent().remove(&hold_key);
+            let Some(hold) = env.storage().persistent().get::<_, EscrowHold>(&hold_key) else {
+                // Already settled through another path.
+                continue;
+            };
+            if hold.user != user || hold.merchant != merchant {
+                continue;
+            }
+            if hold.disputed && hold.amount > 0 {
+                // Keep the record: the dispute still decides who gets it.
+                let keep_for = PAUSE_RECOVERY_TIMELOCK_SECONDS.max(
+                    u64::from(hold.dispute_timeout_ledgers).saturating_mul(SECONDS_PER_LEDGER),
+                );
+                extend_key(&env, &hold_key, keep_for);
+                left_open.push_back(id);
+                continue;
+            }
+            env.storage().persistent().remove(&hold_key);
+            if hold.amount > 0 {
+                custody_out(&env, &hold.token, &user, hold.amount);
+                env.events().publish(
+                    (Symbol::new(&env, "pause_reclaim"), user.clone(), id),
+                    hold.amount,
+                );
             }
         }
-        env.storage().persistent().remove(&ids_key);
-        remove_vault(&env, &user, &merchant);
+        if left_open.is_empty() {
+            env.storage().persistent().remove(&ids_key);
+        } else {
+            env.storage().persistent().set(&ids_key, &left_open);
+            extend_feature_key(&env, &ids_key, PAUSE_RECOVERY_TIMELOCK_SECONDS);
+            env.events().publish(
+                (
+                    Symbol::new(&env, "pause_reclaim_holds_open"),
+                    user.clone(),
+                    merchant.clone(),
+                ),
+                left_open,
+            );
+        }
+        // The vault may already be cancelled; the holds above are reclaimable
+        // either way.
+        if has_vault {
+            remove_vault(&env, &user, &merchant);
+        }
         env.events().publish(
             (
                 Symbol::new(&env, "vault_reclaimed_after_pause"),
@@ -6576,11 +6748,7 @@ impl OrbitContract {
             released_amount: 0,
             status: MilestoneEscrowStatus::Pending,
         };
-        token::Client::new(&env, &token).transfer(
-            &employer,
-            env.current_contract_address(),
-            &total_amount,
-        );
+        custody_in(&env, &token, &employer, total_amount);
         save_milestone_escrow(&env, &escrow);
         env.events().publish(
             (Symbol::new(&env, "milestone_escrow_created"), id),
@@ -6611,11 +6779,7 @@ impl OrbitContract {
             .milestone_amounts
             .get(milestone_index)
             .expect("Milestone amount missing");
-        token::Client::new(&env, &escrow.token).transfer(
-            &env.current_contract_address(),
-            &escrow.contractor,
-            &amount,
-        );
+        custody_out(&env, &escrow.token, &escrow.contractor, amount);
         escrow.released.set(milestone_index, true);
         escrow.released_amount = escrow
             .released_amount
@@ -6661,11 +6825,7 @@ impl OrbitContract {
         let bond_amount = (remaining * 5 / 100).max(1);
 
         // Custody bond from claimant to contract
-        token::Client::new(&env, &escrow.token).transfer(
-            &caller,
-            env.current_contract_address(),
-            &bond_amount,
-        );
+        custody_in(&env, &escrow.token, &caller, bond_amount);
 
         // Store bond record
         let bond_key = DataKey::MilestoneDisputeBond(escrow_id);
@@ -6719,14 +6879,11 @@ impl OrbitContract {
         if split_total != remaining {
             panic_with_error!(&env, OrbitContractError::InvalidDisputeSplit);
         }
-        let contract = env.current_contract_address();
-        let token_client = token::Client::new(&env, &escrow.token);
-
         if employer_split > 0 {
-            token_client.transfer(&contract, &escrow.employer, &employer_split);
+            custody_out(&env, &escrow.token, &escrow.employer, employer_split);
         }
         if contractor_split > 0 {
-            token_client.transfer(&contract, &escrow.contractor, &contractor_split);
+            custody_out(&env, &escrow.token, &escrow.contractor, contractor_split);
         }
 
         // Adjudicate dispute bond if one was staked (#373)
@@ -6744,10 +6901,10 @@ impl OrbitContract {
                 } else {
                     escrow.employer.clone()
                 };
-                token_client.transfer(&contract, &respondent, &bond.amount);
+                custody_out(&env, &escrow.token, &respondent, bond.amount);
             } else {
                 // Legitimate dispute: refund bond to claimant
-                token_client.transfer(&contract, &bond.claimant, &bond.amount);
+                custody_out(&env, &escrow.token, &bond.claimant, bond.amount);
             }
             env.events().publish(
                 (
@@ -6818,20 +6975,11 @@ impl OrbitContract {
         if split_total != remaining {
             panic_with_error!(&env, OrbitContractError::InvalidDisputeSplit);
         }
-        let contract = env.current_contract_address();
         if employer_split > 0 {
-            token::Client::new(&env, &escrow.token).transfer(
-                &contract,
-                &escrow.employer,
-                &employer_split,
-            );
+            custody_out(&env, &escrow.token, &escrow.employer, employer_split);
         }
         if contractor_split > 0 {
-            token::Client::new(&env, &escrow.token).transfer(
-                &contract,
-                &escrow.contractor,
-                &contractor_split,
-            );
+            custody_out(&env, &escrow.token, &escrow.contractor, contractor_split);
         }
         escrow.released_amount = escrow.total_amount;
         escrow.status = MilestoneEscrowStatus::SettledMutual;
@@ -7372,3 +7520,12 @@ mod test_batch_cancel;
 
 #[cfg(test)]
 mod test_delegated_batch;
+
+#[cfg(test)]
+mod test_yield_strategy;
+
+#[cfg(test)]
+mod test_escrow_reclaim;
+
+#[cfg(test)]
+mod test_vault_terms;

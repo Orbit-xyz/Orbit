@@ -16,6 +16,10 @@ const {
     rpc, xdr, Networks, TransactionBuilder, Contract, Address, Account, scValToNative,
 } = require('@stellar/stellar-sdk');
 const { withBillingLock } = require('./idempotency');
+const { compareVaultTerms, reportVaultTermsMismatch } = require('./vault-terms');
+const { dispatchWebhookEvent } = require('./webhooks');
+const { createNotification } = require('./merchant-notifications');
+const { markSubscriptionPastDue } = require('./dunning');
 
 // merchant_vault_cancelled is emitted by merchant_cancel_vault (#501)
 const TRACKED_EVENTS = ['vault_created', 'vault_cancelled', 'merchant_vault_cancelled', 'funds_pulled'];
@@ -39,6 +43,11 @@ const DEFAULTS = {
 };
 
 const SUBSCRIPTION_COLUMNS = `
+    id, plan_id, status, next_billing_date, customer_wallet_address, created_at,
+    coupon_id, promotion_onchain_verified, promotion_discounted_amount, promotion_currency,
+    promotion_expires_at, quoted_rate, last_failure, metadata,
+    plans!inner ( id, merchant_id, interval_seconds, usdc_amount, currency, price_amount,
+        merchants!inner ( id, wallet_address ) )
     id, status, next_billing_date, customer_wallet_address, created_at, agreed_usdc_amount,
     plans!inner ( interval_seconds, merchants!inner ( wallet_address ) )
 `;
@@ -104,6 +113,31 @@ const createSupabaseStore = (supabase, { lockTtlSeconds = DEFAULTS.lockTtlSecond
             return { status: 200 };
         });
         return { skipped: result.status === 409 };
+    },
+
+    // #489: a plan of the same merchant, used to adopt a customer plan change.
+    async getMerchantPlan(planId, merchantId) {
+        const { data, error } = await supabase
+            .from('plans')
+            .select('id, merchant_id, interval_seconds, usdc_amount, currency, price_amount')
+            .eq('id', planId)
+            .eq('merchant_id', merchantId)
+            .maybeSingle();
+        if (error) throw error;
+        return data ?? null;
+    },
+
+    // #489: the vault differs from the plan. Marks the subscription past_due and
+    // notifies the merchant once per distinct set of vault terms.
+    async reportTermsMismatch(sub, comparison) {
+        return reportVaultTermsMismatch({
+            supabase,
+            sub,
+            comparison,
+            markPastDue: (id) => markSubscriptionPastDue(supabase, id),
+            dispatchWebhookEvent,
+            createNotification,
+        });
     },
 
     async loadEventCursor() {
@@ -181,6 +215,8 @@ const fetchVault = async (server, { contractId, networkPassphrase }, user, merch
         vault: {
             intervalSeconds: Number(vault.interval_seconds),
             lastPullTimestamp: Number(vault.last_pull_timestamp),
+            amountPerInterval: vault.amount_per_interval === undefined ? null : String(vault.amount_per_interval),
+            token: vault.token === undefined ? null : String(vault.token),
             // Raw token units the vault charges per interval (#500)
             amountPerInterval: vault.amount_per_interval === undefined ? null : String(vault.amount_per_interval),
             token: vault.token ? String(vault.token) : null,
@@ -196,11 +232,15 @@ const createReconciler = ({
     server,
     contractId,
     networkPassphrase = Networks.TESTNET,
+    // #489: the token every vault must use, when configured (USDC_CONTRACT_ID).
+    expectedToken = null,
     logger = jsonLogger,
     now = () => Date.now(),
     options = {},
 }) => {
     const opts = { ...DEFAULTS, ...options };
+    // Stores without the #489 hooks (older embedders) skip the terms check.
+    const checksTerms = typeof store.reportTermsMismatch === 'function';
 
     const newMetrics = () => ({
         events_ingested: 0,
@@ -209,6 +249,8 @@ const createReconciler = ({
         billing_dates_updated: 0,
         agreed_amounts_updated: 0,
         skipped_locked: 0,
+        terms_mismatches: 0,
+        plan_changes_adopted: 0,
         discrepancies: 0,
         open_vaults_after_cancel: 0,
         errors: 0,
@@ -264,6 +306,48 @@ const createReconciler = ({
         if (await lockedUpdate(metrics, sub, { next_billing_date: expected })) metrics.billing_dates_updated += 1;
     };
 
+    // #489: compares the vault with the subscription's plan. A pending customer
+    // plan change (portal change-plan) is adopted once the vault carries that
+    // plan's terms; any other difference is reported to the merchant.
+    const checkVaultTerms = async (metrics, sub, vault) => {
+        const at = new Date(now());
+        const comparison = compareVaultTerms({ vault, sub, plan: sub.plans, now: at, expectedToken });
+        const pending = sub.metadata?.pending_plan_change;
+        const flagged = sub.last_failure?.code === 'vault_terms_mismatch';
+
+        if (comparison.ok) {
+            if (flagged) {
+                // The customer restored valid terms: billing may resume.
+                await lockedUpdate(metrics, sub, { status: 'active', last_failure: null });
+            }
+            return;
+        }
+
+        if (pending?.plan_id && typeof store.getMerchantPlan === 'function') {
+            const plan = await store.getMerchantPlan(pending.plan_id, sub.plans?.merchant_id);
+            if (plan && compareVaultTerms({ vault, sub, plan, now: at, expectedToken }).ok) {
+                const metadata = { ...(sub.metadata || {}) };
+                delete metadata.pending_plan_change;
+                const fields = { plan_id: plan.id, metadata };
+                if (flagged) Object.assign(fields, { status: 'active', last_failure: null });
+                if (await lockedUpdate(metrics, sub, fields)) {
+                    metrics.plan_changes_adopted += 1;
+                    logger.info('reconciliation.plan_change_adopted', { subscription_id: sub.id, plan_id: plan.id });
+                }
+                return;
+            }
+        }
+
+        discrepancy(metrics, 'vault_terms_mismatch', {
+            subscription_id: sub.id,
+            mismatches: comparison.mismatches.map((m) => m.field),
+            actual: comparison.actual,
+        });
+        const { skipped } = await store.withSubscriptionLock(sub.id, async () => {
+            const result = await store.reportTermsMismatch(sub, comparison);
+            if (result?.reported) metrics.terms_mismatches += 1;
+        });
+        if (skipped) metrics.skipped_locked += 1;
     // #500: reports and MRR use agreed_usdc_amount, so keep it equal to what the vault
     // charges. Rows without one (fiat plans, pending promotions) are left alone.
     const alignAgreedAmount = async (metrics, sub, vaultAmount) => {
@@ -412,6 +496,7 @@ const createReconciler = ({
                     if (result.vault.lastPullTimestamp !== 0) {
                         await alignBillingDate(metrics, sub, result.vault.lastPullTimestamp, result.vault.intervalSeconds, 'ledger_state');
                     }
+                    if (checksTerms) await checkVaultTerms(metrics, sub, result.vault);
                     await alignAgreedAmount(metrics, sub, result.vault.amountPerInterval);
                 }
             } catch (err) {
@@ -535,6 +620,7 @@ const reconcilerFromEnv = () => {
         server: new rpc.Server(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org'),
         contractId: ORBIT_CONTRACT_ID,
         networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+        expectedToken: process.env.USDC_CONTRACT_ID || null,
         options,
     });
 };

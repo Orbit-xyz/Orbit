@@ -2206,6 +2206,10 @@
       "mutating": true,
       "inputs": [
         {
+          "name": "admin",
+          "type": "address"
+        },
+        {
           "name": "token",
           "type": "address"
         }
@@ -2669,6 +2673,19 @@
       ],
       "output": {
         "type": "u64"
+      }
+    },
+    {
+      "name": "get_user_owed_balance",
+      "mutating": false,
+      "inputs": [
+        {
+          "name": "token",
+          "type": "address"
+        }
+      ],
+      "output": {
+        "type": "i128"
       }
     },
     {
@@ -3165,6 +3182,10 @@
       "mutating": true,
       "inputs": [
         {
+          "name": "admin",
+          "type": "address"
+        },
+        {
           "name": "token",
           "type": "address"
         },
@@ -3498,6 +3519,21 @@
         },
         {
           "name": "proof_url",
+          "type": "string"
+        }
+      ],
+      "output": null
+    },
+    {
+      "name": "switch_vault_plan",
+      "mutating": true,
+      "inputs": [
+        {
+          "name": "user",
+          "type": "address"
+        },
+        {
+          "name": "plan_id",
           "type": "string"
         }
       ],

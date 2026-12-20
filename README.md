@@ -47,6 +47,8 @@ Key rules:
 See [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) for the full system design.
 See [Docs/MERCHANT_OPERATIONS.md](Docs/MERCHANT_OPERATIONS.md) for event indexing,
 GraphQL analytics, payroll review, and past-due payment resolution.
+See [Docs/CONTRACT_FUNDS_AND_ADMIN.md](Docs/CONTRACT_FUNDS_AND_ADMIN.md) for who can
+change subscription terms, the yield strategy's admin checks, and escrow holds after a pause.
 
 ---
 

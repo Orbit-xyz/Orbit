@@ -11,7 +11,7 @@ import {
 
 export const ORBIT_CONTRACT_WASM = 'contracts/soroban/target/wasm32v1-none/release/orbit_contract.wasm';
 export const ORBIT_CONTRACT_SOROBAN_SDK = '27.0.6';
-export const ORBIT_CONTRACT_FUNCTION_NAMES = ['approve_and_release_milestone', 'approve_milestone', 'approve_payroll_proposal', 'approve_swap_router', 'batch_create_vaults_delegated', 'batch_disburse', 'batch_disburse_delegated', 'batch_disburse_multisig', 'batch_pause_vaults', 'batch_pull_funds', 'batch_renew_vaults', 'batch_unpause_vaults', 'bump_vault_ttl', 'cancel_batch_payroll', 'cancel_recovery', 'cancel_stream', 'cancel_vault', 'cancel_vault_with_signature', 'claim_admin', 'claim_escrow_funds', 'claim_expired_dispute', 'claim_merkle_payroll', 'claim_payroll_escrow', 'claim_reward', 'claim_shareholder_dividends', 'clear_revenue_splits', 'clear_swap', 'commit_bounty_claim', 'configure_cancellation_terms', 'configure_escrow', 'configure_gas_subsidy', 'configure_loyalty_tiers', 'configure_swap', 'configure_vault_limits', 'configure_vault_loyalty_schedule', 'configure_vault_rate_limit', 'configure_yield_strategy', 'create_basket_vault', 'create_bounty', 'create_elastic_metered_vault', 'create_merkle_payroll', 'create_metered_vault', 'create_milestone_escrow', 'create_milestone_project', 'create_payroll_escrow', 'create_revenue_pool', 'create_sponsored_vault', 'create_stream', 'create_vault', 'create_vault_delegated', 'create_vault_from_plan', 'create_vault_trial_setup_fee', 'create_vault_with_grace_period', 'create_vault_with_limits', 'create_vault_with_recovery', 'create_vault_with_setup_fee', 'create_vault_with_signature', 'create_vault_with_swap', 'create_vault_with_trial', 'deactivate_plan', 'deploy_idle_capital', 'deposit_gas_subsidy', 'deposit_to_pool', 'dispute_milestone_escrow', 'emergency_unwind_yield', 'execute_param_update', 'execute_payroll_proposal', 'execute_vault_recovery', 'get_admin', 'get_basket_vault', 'get_bounty', 'get_escrow', 'get_gas_subsidy_pool', 'get_loyalty_stake', 'get_loyalty_tiers', 'get_merchant_vaults_batch', 'get_merkle_payroll', 'get_metered_elasticity', 'get_metered_vault', 'get_milestone_dispute_bond', 'get_milestone_escrow', 'get_milestone_project', 'get_pause_state', 'get_payroll_escrow', 'get_payroll_proposal', 'get_plan', 'get_protocol_fee', 'get_queued_param', 'get_revenue_pool', 'get_revenue_splits', 'get_reward_admin', 'get_reward_root', 'get_subscriber_badge', 'get_subscriber_bitmap_chunk', 'get_user_nonce', 'get_vault', 'get_vault_rate_limit', 'get_vault_recovery', 'get_vaults_batch', 'get_yield_strategy', 'initiate_vault_recovery', 'is_merkle_leaf_claimed', 'is_paused', 'is_reward_claimed', 'is_subscriber_active', 'mark_subscription_default', 'merchant_cancel_vault', 'mutual_escrow_settlement', 'pause', 'pause_vault', 'propose_admin', 'propose_batch_disburse', 'propose_batch_disburse_multisig', 'prune_vault', 'pull_basket_funds', 'pull_funds', 'pull_metered_funds', 'queue_param_update', 'raise_dispute', 'reclaim_expired_bounty', 'reclaim_merkle_payroll', 'reclaim_paused_vault', 'reclaim_unclaimed_payroll', 'record_failed_pull', 'redeem_yield_principal', 'refund_subscriber', 'register_plan', 'request_milestone_changes', 'resolve_dispute', 'resolve_dispute_with_ruling', 'resolve_pull_dispute', 'resume_vault', 'reveal_bounty_claim', 'revoke_swap_router', 'set_admin', 'set_protocol_fee', 'set_revenue_splits', 'set_reward_root', 'set_subscriber_tier', 'stake_loyalty_tokens', 'submit_milestone_deliverable', 'unpause', 'unstake_loyalty_tokens', 'update_vault', 'update_vault_terms', 'upgrade', 'withdraw_from_stream', 'withdraw_gas_subsidy'] as const;
+export const ORBIT_CONTRACT_FUNCTION_NAMES = ['approve_and_release_milestone', 'approve_milestone', 'approve_payroll_proposal', 'approve_swap_router', 'batch_create_vaults_delegated', 'batch_disburse', 'batch_disburse_delegated', 'batch_disburse_multisig', 'batch_pause_vaults', 'batch_pull_funds', 'batch_renew_vaults', 'batch_unpause_vaults', 'bump_vault_ttl', 'cancel_batch_payroll', 'cancel_recovery', 'cancel_stream', 'cancel_vault', 'cancel_vault_with_signature', 'claim_admin', 'claim_escrow_funds', 'claim_expired_dispute', 'claim_merkle_payroll', 'claim_payroll_escrow', 'claim_reward', 'claim_shareholder_dividends', 'clear_revenue_splits', 'clear_swap', 'commit_bounty_claim', 'configure_cancellation_terms', 'configure_escrow', 'configure_gas_subsidy', 'configure_loyalty_tiers', 'configure_swap', 'configure_vault_limits', 'configure_vault_loyalty_schedule', 'configure_vault_rate_limit', 'configure_yield_strategy', 'create_basket_vault', 'create_bounty', 'create_elastic_metered_vault', 'create_merkle_payroll', 'create_metered_vault', 'create_milestone_escrow', 'create_milestone_project', 'create_payroll_escrow', 'create_revenue_pool', 'create_sponsored_vault', 'create_stream', 'create_vault', 'create_vault_delegated', 'create_vault_from_plan', 'create_vault_trial_setup_fee', 'create_vault_with_grace_period', 'create_vault_with_limits', 'create_vault_with_recovery', 'create_vault_with_setup_fee', 'create_vault_with_signature', 'create_vault_with_swap', 'create_vault_with_trial', 'deactivate_plan', 'deploy_idle_capital', 'deposit_gas_subsidy', 'deposit_to_pool', 'dispute_milestone_escrow', 'emergency_unwind_yield', 'execute_param_update', 'execute_payroll_proposal', 'execute_vault_recovery', 'get_admin', 'get_basket_vault', 'get_bounty', 'get_escrow', 'get_gas_subsidy_pool', 'get_loyalty_stake', 'get_loyalty_tiers', 'get_merchant_vaults_batch', 'get_merkle_payroll', 'get_metered_elasticity', 'get_metered_vault', 'get_milestone_dispute_bond', 'get_milestone_escrow', 'get_milestone_project', 'get_pause_state', 'get_payroll_escrow', 'get_payroll_proposal', 'get_plan', 'get_protocol_fee', 'get_queued_param', 'get_revenue_pool', 'get_revenue_splits', 'get_reward_admin', 'get_reward_root', 'get_subscriber_badge', 'get_subscriber_bitmap_chunk', 'get_user_nonce', 'get_user_owed_balance', 'get_vault', 'get_vault_rate_limit', 'get_vault_recovery', 'get_vaults_batch', 'get_yield_strategy', 'initiate_vault_recovery', 'is_merkle_leaf_claimed', 'is_paused', 'is_reward_claimed', 'is_subscriber_active', 'mark_subscription_default', 'merchant_cancel_vault', 'mutual_escrow_settlement', 'pause', 'pause_vault', 'propose_admin', 'propose_batch_disburse', 'propose_batch_disburse_multisig', 'prune_vault', 'pull_basket_funds', 'pull_funds', 'pull_metered_funds', 'queue_param_update', 'raise_dispute', 'reclaim_expired_bounty', 'reclaim_merkle_payroll', 'reclaim_paused_vault', 'reclaim_unclaimed_payroll', 'record_failed_pull', 'redeem_yield_principal', 'refund_subscriber', 'register_plan', 'request_milestone_changes', 'resolve_dispute', 'resolve_dispute_with_ruling', 'resolve_pull_dispute', 'resume_vault', 'reveal_bounty_claim', 'revoke_swap_router', 'set_admin', 'set_protocol_fee', 'set_revenue_splits', 'set_reward_root', 'set_subscriber_tier', 'stake_loyalty_tokens', 'submit_milestone_deliverable', 'switch_vault_plan', 'unpause', 'unstake_loyalty_tokens', 'update_vault', 'update_vault_terms', 'upgrade', 'withdraw_from_stream', 'withdraw_gas_subsidy'] as const;
 
 export const ORBIT_CONTRACT_STRUCT_NAMES = ['BadgeData', 'BasketVaultData', 'BatchPullResult', 'CompetitiveBounty', 'DelegatedVaultAuth', 'DelegatedVaultAuthorization', 'DisputeBondRecord', 'ElasticityData', 'EscrowHold', 'GasSubsidyPool', 'LoyaltyDiscountTier', 'LoyaltyStake', 'LoyaltyTier', 'MerklePayrollData', 'MeteredVaultData', 'MilestoneEscrow', 'MilestoneInput', 'MilestoneProject', 'MilestoneStage', 'PauseState', 'PaymentSplit', 'PayrollEscrow', 'PayrollProposal', 'PlanData', 'ProtocolFeeConfig', 'RevenuePool', 'RevenuePoolState', 'RevenueSplit', 'SignerSignature', 'TimelockEntry', 'VaultData', 'VaultRateLimit', 'VaultRecoveryRequest', 'YieldStrategyConfig'] as const;
 
@@ -1637,6 +1637,7 @@ export interface DeactivatePlanInput {
 }
 
 export interface DeployIdleCapitalInput {
+  admin: string;
   token: string;
 }
 
@@ -1768,6 +1769,10 @@ export interface GetSubscriberBitmapChunkInput {
 
 export interface GetUserNonceInput {
   user: string;
+}
+
+export interface GetUserOwedBalanceInput {
+  token: string;
 }
 
 export interface GetVaultInput {
@@ -1917,6 +1922,7 @@ export interface RecordFailedPullInput {
 }
 
 export interface RedeemYieldPrincipalInput {
+  admin: string;
   token: string;
   amount: Numeric;
 }
@@ -2021,6 +2027,11 @@ export interface SubmitMilestoneDeliverableInput {
   project_id: Numeric;
   stage_index: number;
   proof_url: string;
+}
+
+export interface SwitchVaultPlanInput {
+  user: string;
+  plan_id: string;
 }
 
 export interface UnpauseInput {
@@ -2328,7 +2339,7 @@ export class OrbitContractClient {
   }
 
   async deployIdleCapital(input: DeployIdleCapitalInput, options: OrbitContractInvokeOptions = {}): Promise<void> {
-    await this.invoker.invoke('deploy_idle_capital', [addressToScVal(input.token)], { readOnly: false, ...options });
+    await this.invoker.invoke('deploy_idle_capital', [addressToScVal(input.admin), addressToScVal(input.token)], { readOnly: false, ...options });
   }
 
   async depositGasSubsidy(input: DepositGasSubsidyInput, options: OrbitContractInvokeOptions = {}): Promise<void> {
@@ -2512,6 +2523,11 @@ export class OrbitContractClient {
     return decodeNative<any>(retval);
   }
 
+  async getUserOwedBalance(input: GetUserOwedBalanceInput, options: OrbitContractInvokeOptions = {}): Promise<bigint> {
+    const retval = await this.invoker.invoke('get_user_owed_balance', [addressToScVal(input.token)], { readOnly: true, ...options });
+    return decodeNative<any>(retval);
+  }
+
   async getVault(input: GetVaultInput, options: OrbitContractInvokeOptions = {}): Promise<VaultData | null> {
     const retval = await this.invoker.invoke('get_vault', [addressToScVal(input.user), addressToScVal(input.merchant)], { readOnly: true, ...options });
     const value = decodeNative<any>(retval);
@@ -2647,7 +2663,7 @@ export class OrbitContractClient {
   }
 
   async redeemYieldPrincipal(input: RedeemYieldPrincipalInput, options: OrbitContractInvokeOptions = {}): Promise<void> {
-    await this.invoker.invoke('redeem_yield_principal', [addressToScVal(input.token), i128ToScVal(input.amount)], { readOnly: false, ...options });
+    await this.invoker.invoke('redeem_yield_principal', [addressToScVal(input.admin), addressToScVal(input.token), i128ToScVal(input.amount)], { readOnly: false, ...options });
   }
 
   async refundSubscriber(input: RefundSubscriberInput, options: OrbitContractInvokeOptions = {}): Promise<void> {
@@ -2712,6 +2728,10 @@ export class OrbitContractClient {
 
   async submitMilestoneDeliverable(input: SubmitMilestoneDeliverableInput, options: OrbitContractInvokeOptions = {}): Promise<void> {
     await this.invoker.invoke('submit_milestone_deliverable', [addressToScVal(input.contractor), u64ToScVal(input.project_id), u32ToScVal(input.stage_index), stringToScVal(input.proof_url)], { readOnly: false, ...options });
+  }
+
+  async switchVaultPlan(input: SwitchVaultPlanInput, options: OrbitContractInvokeOptions = {}): Promise<void> {
+    await this.invoker.invoke('switch_vault_plan', [addressToScVal(input.user), stringToScVal(input.plan_id)], { readOnly: false, ...options });
   }
 
   async unpause(input: UnpauseInput, options: OrbitContractInvokeOptions = {}): Promise<void> {

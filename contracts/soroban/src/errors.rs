@@ -45,6 +45,16 @@ pub enum OrbitContractError {
     NotAShareholder = 321,
     /// #425: basket vault token and amount vectors do not match.
     InvalidBasketVault = 322,
+    /// #491: an admin-only entrypoint was called before any protocol admin
+    /// was configured. Unlike `set_admin`, these never bootstrap the admin.
+    AdminNotConfigured = 323,
+    /// #491: the yield pool or token cannot change while funds are deployed.
+    YieldPositionOpen = 324,
+    /// #491: the lending pool moved a different amount than requested, or
+    /// returned nothing on a withdrawal.
+    YieldPoolMisbehaved = 325,
+    /// #491: deploying would touch funds the contract owes to users.
+    NoIdleCapital = 326,
 }
 
 /// Errors returned by `create_vault_delegated` (#296).

@@ -48,6 +48,9 @@ const { registerDunningWorkflowRoutes, loadDunningWorkflow } = require('./dunnin
 const { registerSigningSessionRoutes } = require('./signing-sessions');
 const { registerTransactionExportRoute, confirmedSettlementAmount } = require('./transaction-report');
 const { registerCustomerPortalRoutes } = require('./customer-portal');
+const { compareVaultTerms, missingVaultComparison, reportVaultTermsMismatch } = require('./vault-terms');
+const { fetchVault: fetchVaultState } = require('./reconciliation');
+const { createNotification: createMerchantNotification } = require('./merchant-notifications');
 const { registerFailureRecoveryRoutes } = require('./failure-recovery');
 const { registerAnalyticsRoutes } = require('./analytics');
 const { registerCouponRoutes } = require('./coupons');
@@ -506,6 +509,36 @@ const loadPullContext = async (supabase, subscriptionId, merchant) => {
     return { sub, merchant };
 };
 
+// #489: reads the subscriber's vault and compares its amount, interval and token
+// with the plan before billing. Coupons, loyalty discounts and fiat quotes are
+// accepted by compareVaultTerms; anything else is a mismatch.
+const verifySubscriptionVaultTerms = async (sub, merchantWallet) => {
+    const contractId = process.env.ORBIT_CONTRACT_ID;
+    const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
+    const result = await fetchVaultState(server, {
+        contractId,
+        networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+    }, sub.customer_wallet_address, merchantWallet);
+    if (result.state === 'missing') return missingVaultComparison();
+    if (result.state !== 'found') throw new Error(`Vault for subscription ${sub.id} is ${result.state}`);
+    return compareVaultTerms({
+        vault: result.vault,
+        sub,
+        plan: sub.plans,
+        expectedToken: process.env.USDC_CONTRACT_ID || null,
+    });
+};
+
+const reportSubscriptionTermsMismatch = (supabase, sub, comparison) => reportVaultTermsMismatch({
+    supabase,
+    sub,
+    comparison,
+    markPastDue: (id) => markSubscriptionPastDue(supabase, id, { fetchImpl: app.locals.fetchImpl }),
+    dispatchWebhookEvent,
+    createNotification: createMerchantNotification,
+    fetchImpl: app.locals.fetchImpl,
+});
+
 // Records the confirmed outcome of a pull transaction, whoever submitted it
 const applyPullOutcome = async ({
     supabase,
@@ -742,6 +775,22 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
             label: "preparing pull",
             resolveMerchant: () => ({ merchantId: sub.plans.merchant_id }),
         }, async () => {
+            // #489: never prepare a pull for a vault whose terms differ from the plan.
+            if (process.env.ORBIT_CONTRACT_ID) {
+                const comparison = await verifySubscriptionVaultTerms(sub, merchant.wallet_address);
+                if (!comparison.ok) {
+                    await reportSubscriptionTermsMismatch(supabase, sub, comparison);
+                    return {
+                        status: 409,
+                        body: {
+                            error: 'The on-chain vault does not match the plan; billing is paused',
+                            code: 'vault_terms_mismatch',
+                            mismatches: comparison.mismatches,
+                        },
+                    };
+                }
+            }
+
             // Price the pull (#96): fiat plans convert price_amount into raw
             // USDC units at the live rate and are rejected when the rate moved
             // more than the slippage tolerance away from the quoted rate.
@@ -1932,8 +1981,16 @@ function startServer() {
                         fetchImpl: app.locals.fetchImpl,
                     });
                 },
+                verifyVaultTerms: (sub) => verifySubscriptionVaultTerms(sub, sub.plans.merchants.wallet_address),
+                onTermsMismatch: ({ sub, comparison }) => reportSubscriptionTermsMismatch(oracleSupabase, sub, comparison),
+                getTransactionStatus: async (hash) => {
+                    const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
+                    return (await server.getTransaction(hash))?.status;
+                },
                 options: recurringPullOptions,
             });
+            // #490: the customer portal requests retries of failed cycles through this worker.
+            app.locals.recurringPullRequester = recurringPullWorker;
             app.locals.recurringPullWorker = startRecurringPullWorker(recurringPullWorker, {
                 intervalMs: Number(process.env.RECURRING_PULL_INTERVAL_MS) || undefined,
             });
