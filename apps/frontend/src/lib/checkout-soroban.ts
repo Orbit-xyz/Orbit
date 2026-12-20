@@ -1,7 +1,8 @@
 import { signTransaction } from "@stellar/freighter-api";
-import { Address, BASE_FEE, Contract, Networks, TransactionBuilder, nativeToScVal, rpc } from "@stellar/stellar-sdk";
+import { Address, BASE_FEE, Contract, TransactionBuilder, nativeToScVal, rpc } from "@stellar/stellar-sdk";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
-export const CHECKOUT_NETWORK = process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+export const CHECKOUT_NETWORK = STELLAR_NETWORK_PASSPHRASE;
 export const CHECKOUT_RPC = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
 
 async function submit(server: rpc.Server, transaction: ReturnType<TransactionBuilder["build"]>, address: string) {

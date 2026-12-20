@@ -2,9 +2,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const { metricsAuth } = require('./health-metrics');
 
 const REPLICATION_LAG_THRESHOLD_SECONDS = 60;
 const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const STORAGE_HEALTH_CACHE_TTL_MS = 5000;
 
 /**
  * Check primary-to-replica WAL replication lag.
@@ -67,12 +69,12 @@ async function checkReplicationLag(options = {}) {
         };
     } catch (err) {
         return {
-            status: 'healthy',
+            status: 'degraded',
             lag_seconds: 0,
             threshold_seconds: thresholdSeconds,
             critical: false,
             fallback: true,
-            message: err.message,
+            error: 'Replication check unavailable',
         };
     }
 }
@@ -151,7 +153,6 @@ function verifyDailySnapshot(options = {}) {
             size_bytes: 0,
             last_snapshot: null,
             error: 'Daily automated snapshot file does not exist',
-            target_file: targetFile || snapshotDir,
         };
     }
 
@@ -168,7 +169,6 @@ function verifyDailySnapshot(options = {}) {
                 size_bytes: sizeBytes,
                 last_snapshot: lastSnapshotIso,
                 error: `Snapshot exists but is empty (${sizeBytes} bytes)`,
-                target_file: targetFile,
             };
         }
 
@@ -181,7 +181,6 @@ function verifyDailySnapshot(options = {}) {
                 last_snapshot: lastSnapshotIso,
                 age_hours: Number(ageHours),
                 error: `Snapshot is stale (${ageHours}h old, expected < 24h)`,
-                target_file: targetFile,
             };
         }
 
@@ -190,7 +189,6 @@ function verifyDailySnapshot(options = {}) {
             exists: true,
             size_bytes: sizeBytes,
             last_snapshot: lastSnapshotIso,
-            target_file: targetFile,
         };
     } catch (err) {
         return {
@@ -198,8 +196,7 @@ function verifyDailySnapshot(options = {}) {
             exists: false,
             size_bytes: 0,
             last_snapshot: null,
-            error: err.message,
-            target_file: targetFile,
+            error: 'Unable to inspect snapshot',
         };
     }
 }
@@ -223,9 +220,10 @@ async function getStorageHealthReport(options = {}) {
     const backup = verifyDailySnapshot(snapshotOptions);
 
     const isCritical = replication.critical || poolMetrics.exhausted;
+    const isDegraded = replication.status !== 'healthy' || backup.status !== 'healthy';
     const overallStatus = isCritical
         ? 'critical'
-        : (backup.status === 'healthy' ? 'healthy' : 'degraded');
+        : (isDegraded ? 'degraded' : 'healthy');
 
     const httpStatus = isCritical ? 503 : 200;
 
@@ -254,16 +252,16 @@ async function getStorageHealthReport(options = {}) {
                 size_bytes: backup.size_bytes,
                 last_snapshot: backup.last_snapshot,
                 error: backup.error || null,
-                file: backup.target_file || null,
             },
         },
     };
 }
 
 /**
- * Registers the /api/health/storage and /health/storage routes on an Express app.
+ * Registers token-protected /api/health/storage and /health/storage routes.
  */
 function registerStorageHealthRoutes(app, options = {}) {
+    const cacheTtlMs = options.cacheTtlMs ?? STORAGE_HEALTH_CACHE_TTL_MS;
     const handler = async (req, res) => {
         try {
             const reportOptions = {
@@ -276,24 +274,36 @@ function registerStorageHealthRoutes(app, options = {}) {
                 },
             };
 
-            const { httpStatus, payload } = await getStorageHealthReport(reportOptions);
+            let cached = app.locals.storageHealthCache;
+            if (!cached || cached.expiresAt <= Date.now()) {
+                cached = {
+                    expiresAt: Date.now() + cacheTtlMs,
+                    report: getStorageHealthReport(reportOptions),
+                };
+                app.locals.storageHealthCache = cached;
+            }
+            const { httpStatus, payload } = await cached.report;
             return res.status(httpStatus).json(payload);
         } catch (err) {
+            if (app.locals.storageHealthCache?.report) delete app.locals.storageHealthCache;
+            console.error('Storage health check failed:', err);
             return res.status(503).json({
                 status: 'error',
                 timestamp: new Date().toISOString(),
-                error: err.message,
+                error: 'Storage health check unavailable',
             });
         }
     };
 
-    app.get('/api/health/storage', handler);
-    app.get('/health/storage', handler);
+    const authorize = options.authorize || metricsAuth(options.getMetricsToken);
+    app.get('/api/health/storage', authorize, handler);
+    app.get('/health/storage', authorize, handler);
 }
 
 module.exports = {
     REPLICATION_LAG_THRESHOLD_SECONDS,
     SNAPSHOT_MAX_AGE_MS,
+    STORAGE_HEALTH_CACHE_TTL_MS,
     checkReplicationLag,
     checkConnectionPool,
     verifyDailySnapshot,

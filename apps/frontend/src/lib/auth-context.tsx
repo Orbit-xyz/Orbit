@@ -5,6 +5,7 @@ import { setMerchantApiKey } from "@/lib/api";
 import { getAddress, getNetwork, isConnected, signMessage } from "@stellar/freighter-api";
 import { clearWalletProvider, persistWalletProvider, type WalletProvider } from "@/lib/wallet-adapters";
 import { connectFreighter } from "@/lib/freighter";
+import { STELLAR_NETWORK } from "@/lib/stellar-network";
 import {
   fetchWalletSession,
   requestWalletChallenge,
@@ -141,7 +142,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
         const network = await getNetwork();
         if (!active) return;
-        const expected = process.env.NEXT_PUBLIC_STELLAR_NETWORK || "TESTNET";
+        const expected = STELLAR_NETWORK;
         const actual = network.network || "";
         setWalletNetworkWarning(actual && actual.toUpperCase() !== expected.toUpperCase()
           ? `Freighter is connected to ${actual}, but Orbit expects ${expected}. Switch networks before making payments.`

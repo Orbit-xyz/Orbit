@@ -73,6 +73,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `WEBHOOK_RETRY_BASE_MS` / `WEBHOOK_RETRY_MAX_MS` | Base and maximum retry backoff; delays double per attempt with jitter (defaults to 30000 / 1800000) | `30000` |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token used for configured webhook-failure alert channels | `123456:bot-token` |
 | `RELAYER_SEQUENCE_LOCK_TTL_MS` | Redis lease duration for serializing submissions from a source account (defaults to 600000) | `600000` |
+| `ORBIT_ENABLE_DEV_FAUCET` | Explicitly enable the testnet faucet outside production; disabled by default | `false` |
 | `DEV_FRIENDBOT_URL` | Friendbot used by `POST /api/dev/fund` (defaults to the public testnet Friendbot) | `https://friendbot.stellar.org` |
 | `DEV_FUND_HORIZON_URL` | Horizon used for the dev USDC trustline (defaults to `HORIZON_URL`, else testnet Horizon) | `https://horizon-testnet.stellar.org` |
 | `DEV_USDC_ISSUER` | USDC issuer the dev trustline points at (defaults to Circle's testnet issuer) | `GBBD47...LFLA5` |
@@ -143,8 +144,9 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `GET` | `/webhooks/dead-letters` | Merchant | Webhook deliveries that failed every retry (`merchant_id` query) |
 | `POST` | `/webhooks/dead-letters/:id/replay` | Merchant | Re-send a dead-lettered delivery once (`merchant_id` body) |
 | `GET` | `/metrics` | `METRICS_TOKEN` | Prometheus metrics |
+| `GET` | `/health/storage` and `/api/health/storage` | `METRICS_TOKEN` | Cached internal storage, replica and backup report |
 | `GET` | `/health` | Public | Soroban RPC sync status and `rpc_lag_ledgers`; 503 when the RPC is critically behind |
-| `POST` | `/api/dev/fund` | Dev only | Fund a testnet account via Friendbot and add the USDC trustline; not registered when `NODE_ENV=production` |
+| `POST` | `/api/dev/fund` | Opt-in testnet only | Fund a public address and return an unsigned USDC trustline transaction |
 
 ---
 
@@ -1191,15 +1193,13 @@ A background poller (every `RPC_LAG_POLL_INTERVAL_MS`, 10s by default) asks the 
 
 ## Testnet Dev Funding
 
-Outside production, `POST /api/dev/fund` bootstraps a testnet account in one call. Friendbot funding is retried on transient errors, and an already-funded account is not an error. Before adding the USDC trustline, the helper checks that the asset exists and skips the trustline if the account already has it:
+The faucet route is disabled unless `ORBIT_ENABLE_DEV_FAUCET=true` and the backend is configured for Stellar Testnet. It is never registered in production, and requests are limited per IP and address. Friendbot funding is retried on transient errors, and an already-funded account is not an error. The route accepts only a public address; it never receives or returns wallet secrets. After funding, it returns an unsigned trustline transaction for the connected wallet to sign:
 
 ```bash
-# Fund an account you control and add the USDC trustline
-curl -X POST localhost:3001/api/dev/fund -H 'Content-Type: application/json' -d '{"secret_key":"S..."}'
-# Fund only (a trustline must be signed by the account's secret)
+# Enable the faucet in a local testnet environment before starting the API:
+# ORBIT_ENABLE_DEV_FAUCET=true
+# Fund an account you control; the dashboard signs and submits the trustline
 curl -X POST localhost:3001/api/dev/fund -H 'Content-Type: application/json' -d '{"public_key":"G..."}'
-# Generate, fund and return a new keypair
-curl -X POST localhost:3001/api/dev/fund -H 'Content-Type: application/json' -d '{}'
 ```
 
-The route is not registered when `NODE_ENV=production`, it re-checks `NODE_ENV` on every request, and it refuses to run when `STELLAR_NETWORK_PASSPHRASE` is not the testnet passphrase. The helpers `fundTestnetAccount(publicKey)` and `ensureUsdcTrustline(keypair)` are exported from `dev-faucet.js` for scripts and tests.
+The response contains the unsigned `transaction_xdr` under `trustline`; only the wallet should sign and submit it. The helpers `fundTestnetAccount(publicKey)` and `prepareUsdcTrustline(publicKey)` are exported from `dev-faucet.js` for scripts and tests.

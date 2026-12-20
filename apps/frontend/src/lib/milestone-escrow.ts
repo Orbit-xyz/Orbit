@@ -2,7 +2,6 @@ import {
   Address,
   BASE_FEE,
   Contract,
-  Networks,
   StrKey,
   TransactionBuilder,
   nativeToScVal,
@@ -10,13 +9,14 @@ import {
   rpc,
   xdr,
 } from "@stellar/stellar-sdk";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 import freighterApi from "@stellar/freighter-api";
 const { getAddress, isConnected, requestAccess, signTransaction } = freighterApi;
 
 export const MILESTONE_CONTRACT_ID = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID || "";
 export const MILESTONE_TOKEN_ID = process.env.NEXT_PUBLIC_USDC_CONTRACT_ID || "";
 export const MILESTONE_RPC = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
-export const MILESTONE_NETWORK = process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+export const MILESTONE_NETWORK = STELLAR_NETWORK_PASSPHRASE;
 
 export type MilestoneStageDraft = {
   title: string;
