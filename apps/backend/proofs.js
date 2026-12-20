@@ -149,17 +149,20 @@ async function computeActiveSubscriberCommitment({
     let activeSubscribers = subscribers;
 
     if (!activeSubscribers && supabase) {
+        // The merchant is on the plan, not on the subscription (#520).
         const { data, error } = await supabase
             .from('subscriptions')
-            .select('id, merchant_id, customer_wallet_address, status, plan_id, agreed_usdc_amount, plans(id, name, usdc_amount)')
-            .eq('merchant_id', merchantId)
+            .select('id, customer_wallet_address, status, plan_id, agreed_usdc_amount, plans!inner(id, name, usdc_amount, merchant_id)')
+            .eq('plans.merchant_id', merchantId)
             .eq('status', 'active');
 
-        if (!error && data) {
-            activeSubscribers = data;
-        } else {
-            activeSubscribers = [];
+        // Never build a proof on a failed read: it would sign zero subscribers.
+        if (error || !data) {
+            const failure = new Error(`Could not read active subscribers: ${error?.message || 'no data returned'}`);
+            failure.cause = error;
+            throw failure;
         }
+        activeSubscribers = data;
     }
 
     if (!activeSubscribers) activeSubscribers = [];
