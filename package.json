@@ -11,7 +11,6 @@
     "dev:backend": "node apps/backend/index.js",
     "test:e2e": "node e2e/tests.js",
     "test:e2e:verbose": "NODE_DEBUG=* node e2e/tests.js"
-    "dev:backend": "node apps/backend/index.js"
   },
   "engines": {
     "node": ">=22"

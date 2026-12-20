@@ -1162,3 +1162,51 @@ CREATE TABLE IF NOT EXISTS merchant_analytics_challenges (
 CREATE INDEX IF NOT EXISTS merchant_analytics_challenges_expiry_idx
     ON merchant_analytics_challenges(expires_at);
 ALTER TABLE merchant_analytics_challenges ENABLE ROW LEVEL SECURITY;
+
+-- 17. External billing reconciliation (#506)
+-- Audit trail for Stripe and Shopify webhook events reconciled to Orbit
+-- subscriptions. merchant_id scopes every row to one merchant so cross-
+-- merchant queries are impossible at the database level.
+CREATE TABLE IF NOT EXISTS billing_reconciliations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    subscription_id UUID REFERENCES subscriptions(id) ON DELETE SET NULL,
+    merchant_id UUID REFERENCES merchants(id) ON DELETE CASCADE,
+    platform VARCHAR(32) NOT NULL CHECK (platform IN ('stripe', 'shopify')),
+    event_id VARCHAR(255) NOT NULL,
+    event_type VARCHAR(100) NOT NULL,
+    external_customer_id VARCHAR(255),
+    external_order_id VARCHAR(255),
+    status_before VARCHAR(50),
+    status_after VARCHAR(50),
+    reconciled_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    UNIQUE (platform, event_id)
+);
+CREATE INDEX IF NOT EXISTS billing_reconciliations_merchant_idx
+    ON billing_reconciliations (merchant_id, reconciled_at DESC);
+CREATE INDEX IF NOT EXISTS billing_reconciliations_subscription_idx
+    ON billing_reconciliations (subscription_id);
+
+ALTER TABLE billing_reconciliations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE billing_reconciliations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON billing_reconciliations TO service_role;
+
+-- Per-merchant platform integration config (Shopify shop domain, webhook
+-- secret, etc.). One row per (merchant, platform) pair.
+CREATE TABLE IF NOT EXISTS merchant_integrations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    platform VARCHAR(32) NOT NULL CHECK (platform IN ('shopify', 'stripe')),
+    shop_domain VARCHAR(255),                -- Shopify: <store>.myshopify.com
+    webhook_secret TEXT,                     -- per-merchant HMAC secret
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (merchant_id, platform)
+);
+CREATE INDEX IF NOT EXISTS merchant_integrations_platform_domain_idx
+    ON merchant_integrations (platform, shop_domain);
+
+ALTER TABLE merchant_integrations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE merchant_integrations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON merchant_integrations TO service_role;
