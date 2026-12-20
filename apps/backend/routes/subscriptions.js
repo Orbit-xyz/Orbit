@@ -318,70 +318,7 @@ const registerSubscriptionRoutes = (app, {
     // ==========================================
     // POST /subscriptions/:id/cancel closes the vault on-chain: see merchant-cancellation.js (#501)
 
-    app.post('/subscriptions/:id/refund', authenticateMerchant, async (req, res) => {
-        try {
-            const { id } = req.params;
-            const { amount, reason, prorated } = req.body || {};
-            const supabase = getSupabase();
-            if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-
-            const { data: sub, error } = await supabase
-                .from('subscriptions')
-                .select('*, plans(*)')
-                .eq('id', id)
-                .single();
-
-            if (isNoRowsError(error) || !sub) return res.status(404).json({ error: "Subscription not found" });
-            if (error) throw error;
-            // Never disclose whether another merchant owns this subscription.
-            if (sub.plans?.merchant_id !== req.merchant.id) {
-                return res.status(404).json({ error: "Subscription not found" });
-            }
-
-            const merchantId = sub.plans?.merchant_id;
-            const refundAmount = amount ?? sub.agreed_usdc_amount ?? sub.plans?.usdc_amount;
-
-            await writeAuditLog(supabase, {
-                merchantId,
-                actorAddress: getActorAddress(req, sub.customer_wallet_address),
-                action: 'subscription.refund',
-                resourceType: 'subscription',
-                resourceId: id,
-                ipAddress: getClientIp(req),
-                changesBefore: null,
-                changesAfter: { amount: refundAmount, reason, prorated: !!prorated },
-            });
-
-            if (merchantId) {
-                await dispatchWebhookEvent(supabase, {
-                    merchantId,
-                    eventType: 'payment.refunded',
-                    payload: {
-                        event: 'payment.refunded',
-                        subscription_id: id,
-                        customer_wallet_address: sub.customer_wallet_address,
-                        refund_amount: refundAmount,
-                        reason: reason || 'Customer refund request',
-                        prorated: !!prorated,
-                    },
-                    fetchImpl: app.locals.fetchImpl,
-                });
-            }
-
-            res.status(200).json({
-                message: "Refund processed successfully",
-                refund: {
-                    subscription_id: id,
-                    amount: refundAmount,
-                    reason: reason || 'Customer refund request',
-                    prorated: !!prorated,
-                },
-            });
-        } catch (err) {
-            console.error("Error processing refund:", err);
-            res.status(500).json({ error: err.message });
-        }
-    });
+    // POST /subscriptions/:id/refund sends the refund on-chain: see refunds.js (#487)
 
     app.get('/subscriptions/:id/timeline', authenticateMerchant, async (req, res) => {
         try {
@@ -454,11 +391,12 @@ const registerSubscriptionRoutes = (app, {
                         timeline.push({
                             id: log.id,
                             type: 'refund',
-                            title: 'Prorated Refund Issued',
+                            title: 'Refund Confirmed On-Chain',
                             description: `Refund credited back to subscriber (${log.changes_after?.reason || 'merchant initiated'})`,
-                            amount: log.changes_after?.amount,
+                            amount: log.changes_after?.amount_units ?? log.changes_after?.amount,
                             timestamp: log.created_at,
                             status: 'info',
+                            txHash: log.changes_after?.tx_hash,
                         });
                     } else if (log.action === 'subscription.cancel' || log.action === 'subscription.dunning_cancelled') {
                         timeline.push({

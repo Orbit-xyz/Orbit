@@ -5,7 +5,7 @@ const { buildSubgraphSchema } = require('@apollo/subgraph');
 const { parse, GraphQLError } = require('graphql');
 const DataLoader = require('dataloader');
 const { Keypair, StrKey } = require('@stellar/stellar-sdk');
-const { parseApiKey, hashApiKey } = require('./apiKeys');
+const { parseApiKey, hashApiKey, resolveKeyRole } = require('./apiKeys');
 const { createRateLimiter } = require('./rateLimit');
 
 const typeDefs = parse(`
@@ -51,7 +51,7 @@ const typeDefs = parse(`
   input Pagination { limit: Int = 50, offset: Int = 0 }
   input Timeframe { from: String!, to: String! }
   type SubscriptionPage { nodes: [Subscription!]!, total: Int!, limit: Int!, offset: Int! }
-  type Analytics { activeSubscribers: Int!, settledPayments: Int!, settledAmount: String!, from: String!, to: String! }
+  type Analytics { activeSubscribers: Int!, settledPayments: Int!, settledAmount: String!, refunds: Int!, refundedAmount: String!, netAmount: String!, from: String!, to: String! }
   type PaymentSettlement {
     id: ID!
     merchantId: ID!
@@ -248,7 +248,14 @@ const resolvers = {
             const { data } = await rows(ctx.supabase.rpc('merchant_analytics', {
                 p_merchant_id: ctx.merchant.id, p_from: from.toISOString(), p_to: to.toISOString(),
             }));
-            return { ...data, from: from.toISOString(), to: to.toISOString() };
+            return {
+                refunds: 0,
+                refundedAmount: '0',
+                netAmount: data?.settledAmount ?? '0',
+                ...data,
+                from: from.toISOString(),
+                to: to.toISOString(),
+            };
         },
     },
     Merchant: {
@@ -511,12 +518,20 @@ function registerGraphql(app, getSupabase, authenticateMerchant) {
                 }
                 if (!parsed) throw new Error('Authentication required');
                 const { data: key, error } = await supabase.from('api_keys')
-                    .select('key_prefix,environment,revoked_at,merchants(id,name,wallet_address)')
+                    .select('key_prefix,environment,revoked_at,organization_member_wallet,organization_id,merchants(id,name,wallet_address)')
                     .eq('key_hash', hashApiKey(token)).maybeSingle();
                 if (error || !key || key.revoked_at || !key.merchants ||
                     key.key_prefix !== parsed.prefix || key.environment !== parsed.environment) {
                     throw new Error('Invalid or revoked API key');
                 }
+                // A removed member's key cannot open the stream (#486); every
+                // remaining role may read the settlement feed.
+                const role = await resolveKeyRole(supabase, {
+                    merchantId: key.merchants.id,
+                    memberWallet: key.organization_member_wallet,
+                    organizationId: key.organization_id,
+                });
+                if (!role) throw new Error('Invalid or revoked API key');
                 ctx.extra.merchant = key.merchants;
             },
             context: (ctx) => ({

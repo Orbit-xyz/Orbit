@@ -353,22 +353,7 @@ export async function cancelSubscription(
   return handleResponse(res, "Failed to cancel subscription");
 }
 
-/**
- * Issues a prorated or custom refund to a subscriber.
- */
-export async function refundSubscription(
-  subscriptionId: string,
-  amount?: number,
-  reason?: string
-): Promise<{ message: string; refund: Record<string, unknown> }> {
-  const url = new URL(`/subscriptions/${subscriptionId}/refund`, ORBIT_API_URL);
-  const res = await fetch(url.toString(), {
-    method: "POST",
-    headers: merchantRequestHeaders(),
-    body: JSON.stringify({ amount, reason, prorated: amount === undefined }),
-  });
-  return handleResponse(res, "Failed to process refund");
-}
+// Refunds are sent on-chain: use refundSubscriptionOnChain from ./merchant-refund (#487).
 
 /**
  * Generates an instant customer self-service recovery link for past-due vaults.

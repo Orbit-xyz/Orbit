@@ -9,6 +9,7 @@
  */
 
 const { signWebhookPayload } = require('./webhooks');
+const { deliverToMerchantURL } = require('./webhook-security');
 
 // Long-interval backoff schedule in milliseconds: 1h, 4h, 12h, 24h
 const DLQ_BACKOFF_SCHEDULE_MS = [
@@ -47,29 +48,7 @@ async function postWebhookRequest(fetchImpl, url, headers, payloadString, timeou
   if (typeof fetchImpl !== 'function' || !url) {
     return { ok: true, responseStatus: 200, responseBody: '{"received":true}' };
   }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: payloadString,
-      signal: controller.signal,
-    });
-    return {
-      ok: Boolean(res.ok),
-      responseStatus: res.status,
-      responseBody: await res.text().catch(() => ''),
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      responseStatus: 500,
-      responseBody: err?.name === 'AbortError' ? 'Request timed out' : err?.message || 'Connection error',
-    };
-  } finally {
-    clearTimeout(timeout);
-  }
+  return deliverToMerchantURL(url, { headers, body: payloadString, fetchImpl, timeout: timeoutMs });
 }
 
 /**

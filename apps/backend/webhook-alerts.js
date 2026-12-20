@@ -1,6 +1,7 @@
 const { sendServerError } = require('./server-error');
 const crypto = require('crypto');
 const { z } = require('zod');
+const { safeOutboundRequest } = require('./webhook-security');
 
 // Rolling window used for the per-endpoint failure rate (15 minutes).
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
@@ -205,11 +206,14 @@ const buildIncidentAlert = (transition, { frontendUrl } = {}) => {
     };
 };
 
+// Alert destinations are merchant-controlled URLs, so they go through the
+// same SSRF-safe request path as webhook deliveries.
 const postJson = async (fetchImpl, url, body, headers = {}) => {
-    const res = await fetchImpl(url, {
+    const res = await safeOutboundRequest(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify(body),
+        fetchImpl,
     });
     if (!res.ok) throw new Error(`${res.status} from alert destination`);
     return res;

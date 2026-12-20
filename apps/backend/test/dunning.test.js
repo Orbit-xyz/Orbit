@@ -104,7 +104,7 @@ describe('Dunning Management System', () => {
       id: validSubscriptionId,
       status: 'past_due',
       dunning_status: 'pending',
-      retry_count: 3, // next attempt makes it 4 (>= MAX_DUNNING_RETRIES)
+      retry_count: 3, // the fourth and final step of the default workflow is due
       next_dunning_retry_at: '2026-01-01T00:00:00Z',
       customer_wallet_address: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
       plans: {
@@ -140,10 +140,16 @@ describe('Dunning Management System', () => {
       }),
     };
 
+    // The final step makes a real pull attempt before it cancels (#488)
+    const requestPull = vi.fn(async () => ({ status: 'failed', error: 'insufficient balance' }));
     const result = await processDunningRetries(mockSupabase, {
       now: new Date('2026-01-02T00:00:00Z'),
       fetchImpl: vi.fn(),
+      requestPull,
+      env: {},
     });
+
+    expect(requestPull).toHaveBeenCalledWith(validSubscriptionId, { minIntervalSeconds: 0, resumeInFlight: true });
 
     expect(result.processed).toBe(1);
     expect(result.results[0].action).toBe('cancelled');

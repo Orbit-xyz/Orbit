@@ -112,6 +112,8 @@ CREATE TABLE organization_members (
 );
 CREATE INDEX organization_members_org_role_idx ON organization_members (organization_id, role);
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS organization_member_wallet VARCHAR(255);
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS api_keys_member_idx ON api_keys (merchant_id, organization_member_wallet) WHERE organization_member_wallet IS NOT NULL;
 ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE organization_members ENABLE ROW LEVEL SECURITY;
 

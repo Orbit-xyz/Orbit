@@ -8,6 +8,7 @@ const { z } = require('zod');
 const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } = require('@stellar/stellar-sdk');
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
 const { API_KEY_ENVIRONMENTS, issueApiKey, requireApiKey } = require('./apiKeys');
+const { authorizeMerchantRoute } = require('./permissions');
 const {
     createFailureLimiter,
     createRateLimiter,
@@ -34,6 +35,7 @@ const {
     verifyWebhookEndpoint,
 } = require('./webhooks');
 const { createDeliveryAlertObserver, createEndpointAlertNotifier, registerWebhookAlertRoutes } = require('./webhook-alerts');
+const { validateWebhookURL } = require('./webhook-security');
 const {
     DUNNING_INTERVAL_DAYS,
     MAX_DUNNING_RETRIES,
@@ -44,7 +46,7 @@ const {
 const { registerComplianceRoutes } = require('./compliance');
 const { registerDomainRoutes } = require('./domains');
 const { registerGiftPassRoutes } = require('./gift-passes');
-const { registerDunningWorkflowRoutes, loadDunningWorkflow } = require('./dunning-workflow');
+const { registerDunningWorkflowRoutes } = require('./dunning-workflow');
 const { registerSigningSessionRoutes } = require('./signing-sessions');
 const { registerTransactionExportRoute, confirmedSettlementAmount } = require('./transaction-report');
 const { registerCustomerPortalRoutes } = require('./customer-portal');
@@ -128,6 +130,7 @@ const {
 const { registerPlanRoutes } = require('./routes/plans');
 const { registerSubscriptionRoutes } = require('./routes/subscriptions');
 const { createMerchantCancellation, registerMerchantCancellationRoutes } = require('./merchant-cancellation');
+const { createRefunds, registerRefundRoutes } = require('./refunds');
 const { registerRateRoutes } = require('./routes/rates');
 const { registerRelayRoutes } = require('./routes/relay');
 
@@ -256,7 +259,7 @@ const getExchangeRateWorker = () => {
 };
 
 // Merchant routes: authenticate the API key, then apply its rate limit
-const authenticateMerchant = [requireApiKey(getSupabase), reputation.markAuthenticated, apiKeyRateLimit];
+const authenticateMerchant = [requireApiKey(getSupabase), reputation.markAuthenticated, apiKeyRateLimit, authorizeMerchantRoute];
 registerWalletAuth(app, getSupabase, authenticateMerchant);
 // Request signatures on state-changing merchant routes (#364). Signed requests are
 // always verified; REQUIRE_REQUEST_SIGNATURES=true also rejects unsigned ones.
@@ -466,6 +469,17 @@ registerMerchantCancellationRoutes(app, {
         getCredentialService: () => credentialService,
         getFetchImpl: () => app.locals.fetchImpl,
         getEventBus: () => app.locals.paymentEventBus,
+        pollTimeoutMs: () => app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
+        pollIntervalMs: () => app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
+    }),
+});
+registerRefundRoutes(app, {
+    getSupabase,
+    authenticateMerchant,
+    refunds: createRefunds({
+        getSorobanServer,
+        waitForTransaction,
+        getFetchImpl: () => app.locals.fetchImpl,
         pollTimeoutMs: () => app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
         pollIntervalMs: () => app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
     }),
@@ -1256,13 +1270,12 @@ app.post('/dunning/process', authenticateMerchant, async (req, res) => {
     try {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-        const merchant_id = req.merchant.id;
-        // Use the merchant's saved dunning workflow when one exists (#190)
-        const workflow = await loadDunningWorkflow(supabase, merchant_id);
+        // The merchant's saved dunning workflow applies (#190). Retries pull through
+        // the recurring pull worker (#488); without it every due step is deferred.
         const result = await processDunningRetries(supabase, {
-            merchantId: merchant_id,
+            merchantId: req.merchant.id,
             fetchImpl: app.locals.fetchImpl,
-            workflowSteps: workflow?.steps || null,
+            requestPull: app.locals.recurringPullRequester?.requestPull ?? null,
         });
         res.status(200).json(result);
     } catch (err) {
@@ -1294,6 +1307,16 @@ const loadOwnedWebhook = async (supabase, webhookId, merchantId) => {
     return data || null;
 };
 
+// Webhook URLs are checked when saved and again on every delivery (#485).
+const webhookURLError = async (url) => {
+    try {
+        await validateWebhookURL(url, process.env.NODE_ENV === 'production');
+        return null;
+    } catch (err) {
+        return `Webhook URL is not allowed: ${err.message}`;
+    }
+};
+
 app.get('/webhooks', authenticateMerchant, async (req, res) => {
     if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
@@ -1320,6 +1343,8 @@ app.post('/webhooks', authenticateMerchant, async (req, res) => {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
     }
     if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
+    const urlError = await webhookURLError(parseResult.data.url);
+    if (urlError) return res.status(400).json({ error: urlError });
 
     try {
         const { url, events, signing_secret } = parseResult.data;
@@ -1365,6 +1390,10 @@ app.put('/webhooks/:id', authenticateMerchant, async (req, res) => {
     const parseResult = updateWebhookSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
+    }
+    if (parseResult.data.url !== undefined) {
+        const urlError = await webhookURLError(parseResult.data.url);
+        if (urlError) return res.status(400).json({ error: urlError });
     }
 
     try {
@@ -1996,6 +2025,15 @@ function startServer() {
             app.locals.recurringPullWorker = startRecurringPullWorker(recurringPullWorker, {
                 intervalMs: Number(process.env.RECURRING_PULL_INTERVAL_MS) || undefined,
             });
+            // #488: run every merchant's due dunning steps on a schedule.
+            const dunningIntervalMs = Number(process.env.DUNNING_INTERVAL_MS) || 60 * 60 * 1000;
+            app.locals.dunningRunner = setInterval(() => {
+                processDunningRetries(oracleSupabase, {
+                    fetchImpl: app.locals.fetchImpl,
+                    requestPull: recurringPullWorker.requestPull,
+                }).catch((error) => console.error('Dunning run failed:', error.message));
+            }, dunningIntervalMs);
+            app.locals.dunningRunner.unref?.();
         }
     } else {
         console.warn("Oracle worker not started: Supabase client not initialized");

@@ -224,8 +224,9 @@ describe('portal subscription list (#490)', () => {
         expect(pastDue.status).toBe('past_due');
         expect(pastDue.failure).toMatchObject({ code: 'insufficient_balance', occurred_at: '2026-12-01T00:05:00Z' });
         expect(pastDue.failure.reason).toMatch(/balance/i);
-        // Default dunning: runs at day 1, +3, +5, +7 -> cancelled 2026-12-17.
-        expect(pastDue.access_ends_at).toBe('2026-12-17T00:00:00.000Z');
+        // Default workflow (#488): steps on day 1, 3, 5 and 7 after the failure. The
+        // next step (day 1) is due 2026-12-02, so the final attempt runs 2026-12-08.
+        expect(pastDue.access_ends_at).toBe('2026-12-08T00:00:00.000Z');
         const active = res.body.subscriptions.find((s) => s.id === SUB_ACTIVE);
         expect(active.failure).toBeNull();
         expect(active.access_ends_at).toBeNull();

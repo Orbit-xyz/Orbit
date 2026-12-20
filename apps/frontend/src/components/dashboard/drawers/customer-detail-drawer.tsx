@@ -22,10 +22,10 @@ import {
 import { SubscriberRecord, PaymentTimelineEvent } from "../dashboard-types";
 import {
   fetchSubscriptionTimeline,
-  refundSubscription,
   generateRecoveryLink,
 } from "@/lib/api";
 import { cancelSubscriptionOnChain } from "@/lib/merchant-cancellation";
+import { refundSubscriptionOnChain, unitsToUsdc } from "@/lib/merchant-refund";
 
 interface CustomerDetailDrawerProps {
   isOpen: boolean;
@@ -143,26 +143,38 @@ export function CustomerDetailDrawer({
     setActionSuccess(null);
 
     try {
-      const parsedAmount = parseFloat(refundAmount);
-      await refundSubscription(subscriber.id, isNaN(parsedAmount) ? undefined : parsedAmount, refundReason || "Merchant initiated refund");
-      setActionSuccess(`Refund of ${parsedAmount || subscriber.amount} USDC processed successfully.`);
+      const reason = refundReason || "Merchant initiated refund";
+      const result = await refundSubscriptionOnChain(
+        subscriber.id,
+        refundAmount,
+        reason,
+        (message) => setActionSuccess(message),
+      );
+      const refunded = unitsToUsdc(result.amountUnits);
       setShowRefundForm(false);
+      if (result.state === "pending") {
+        // Nothing is reported as refunded until the transaction is confirmed
+        setActionSuccess(`Refund of ${refunded} USDC submitted. It is waiting for on-chain confirmation.`);
+        return;
+      }
+      setActionSuccess(`Refund of ${refunded} USDC confirmed on-chain.`);
       setTimeline((prev) => [
         {
-          id: `refund-${Date.now()}`,
+          id: `refund-${result.txHash || Date.now()}`,
           type: "refund",
-          title: "Prorated Refund Issued",
-          description: `Refund credited back to subscriber (${refundReason || "Merchant initiated"}).`,
-          amount: isNaN(parsedAmount) ? subscriber.amount : parsedAmount,
+          title: "Refund Confirmed On-Chain",
+          description: `Refund credited back to subscriber (${reason}).`,
+          amount: refunded,
           timestamp: new Date().toISOString(),
           status: "info",
+          txHash: result.txHash || undefined,
         },
         ...prev,
       ]);
       if (onSubscriberUpdated) {
         onSubscriberUpdated({
           ...subscriber,
-          totalSettled: Math.max(0, subscriber.totalSettled - (isNaN(parsedAmount) ? subscriber.amount : parsedAmount)),
+          totalSettled: Math.max(0, subscriber.totalSettled - refunded),
         });
       }
     } catch (err: unknown) {
@@ -449,7 +461,7 @@ export function CustomerDetailDrawer({
                 className="button button-secondary text-xs h-8 px-3 flex items-center gap-1.5"
               >
                 <DollarSign size={12} />
-                <span>Issue Prorated Refund</span>
+                <span>Issue Refund</span>
               </button>
 
               {/* Cancel Subscription Trigger */}
@@ -477,7 +489,8 @@ export function CustomerDetailDrawer({
                     </label>
                     <input
                       type="number"
-                      step="0.01"
+                      step="0.0000001"
+                      min="0.0000001"
                       required
                       value={refundAmount}
                       onChange={(e) => setRefundAmount(e.target.value)}
@@ -510,7 +523,7 @@ export function CustomerDetailDrawer({
                     disabled={isProcessingRefund}
                     className="button button-primary text-xs h-7 px-3"
                   >
-                    {isProcessingRefund ? "Processing..." : "Confirm & Send Refund"}
+                    {isProcessingRefund ? "Waiting for wallet..." : "Sign & Send Refund"}
                   </button>
                 </div>
               </form>

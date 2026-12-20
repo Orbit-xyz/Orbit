@@ -53,6 +53,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `RECURRING_PULLS_ENABLED` | Starts the recurring pull daemon only when explicitly set to `true`; requires the relayer and the recurring-pull migration | `false` |
 | `RECURRING_PULL_SIGNER_URL` | HTTPS endpoint for the merchant-controlled signer/HSM gateway; receives a scoped pull authorization, never a private key | `https://signer.example/sign` |
 | `RECURRING_PULL_SIGNER_TOKEN` | Bearer token used to authenticate requests to the configured signer | `******` |
+| `DUNNING_INTERVAL_MS` | How often due dunning steps run while the recurring pull worker is enabled (#488) | `3600000` |
 | `RECURRING_PULL_INTERVAL_MS` | Delay between daemon scans (defaults to 30000 ms) | `30000` |
 | `RECURRING_PULL_MAX_ATTEMPTS` | Maximum submission attempts per cycle, including the first attempt (defaults to 4) | `4` |
 | `RELAYER_RATE_LIMIT_MAX` / `RELAYER_RATE_LIMIT_WINDOW_MS` | Relay requests allowed per merchant per window (defaults to 10 per 60000 ms) | `10` |
@@ -124,6 +125,10 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `POST` | `/subscriptions/:id/cancel` | API key | Request a cancellation: an unsigned `merchant_cancel_vault` transaction (`202`), or `200` when no vault needs closing |
 | `POST` | `/subscriptions/:id/cancel/submit` | API key | Submit the signed transaction (`signed_xdr`) or report its hash (`tx_hash`); cancels once the vault is gone |
 | `POST` | `/subscriptions/:id/cancel/abort` | API key | The signature was rejected: restore the previous status |
+| `POST` | `/subscriptions/:id/refund` | API key | Reserve a refund of a settled payment and return the unsigned `approve` or `refund_subscriber` transaction (`202`) |
+| `GET` | `/subscriptions/:id/refunds` | API key | List a subscription's refunds and their status |
+| `POST` | `/refunds/:id/submit` | API key | Submit a signed approval or refund (`signed_xdr`), or report a hash (`tx_hash`); confirms once the on-chain refund is verified |
+| `POST` | `/refunds/:id/cancel` | API key | Release a refund that was never submitted |
 | `POST` | `/subscriptions/:id/balance-reminder` | API key | Email an at-risk subscriber a top-up link (24h cooldown per subscription) |
 | `POST` | `/api-keys` | API key | Create an API key (secret shown once) |
 | `GET` | `/api-keys` | API key | List the merchant's API keys |
@@ -190,6 +195,14 @@ curl -X DELETE http://localhost:3001/api-keys/<key id> -H "Authorization: Bearer
 ```
 
 `POST /api-keys` deliberately does not support `Idempotency-Key`, since replaying the response would require persisting the secret.
+
+### Organization roles
+
+Keys issued with `POST /organizations/:organizationId/api-keys` belong to one organization member and act with that member's role: `owner`, `admin`, `developer` or `viewer`. Merchant keys without a member, and wallet sessions, act as `owner`.
+
+- The role is loaded on every request, so a role change applies immediately, and removing a member revokes their keys (`401`).
+- Each merchant route declares the lowest role allowed to call it in [`permissions.js`](permissions.js). Viewers can only read; developers can also manage webhooks, alert channels, usage records and pulls; admins can also change plans, coupons, subscriptions, refunds, dunning and the team; only owners can create or revoke merchant keys, change payout splits, erase data or restore snapshots.
+- A route without a declared role is refused (`403`) for every non-owner key, and `test/permissions.test.js` fails until a role is declared.
 
 ### Request signatures
 
@@ -649,6 +662,35 @@ curl -X POST http://localhost:3001/subscriptions/$ID/cancel -H "Authorization: B
 curl -X POST http://localhost:3001/subscriptions/$ID/cancel/submit -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" -d '{"signed_xdr":"<signed XDR>"}'
 ```
+
+### 5c. Refunding a payment (#487)
+
+A refund moves tokens on-chain with the contract's `refund_subscriber`, which pulls them from the merchant wallet with `transfer_from`. The merchant signs every transaction; nothing reports a refund until it is confirmed.
+
+**Amounts are raw token units everywhere in the refund API**: USDC has 7 decimals, so `1 USDC = 10000000`. This is the unit of `plans.usdc_amount` and `payment_transactions.amount_usdc_units`. Send amounts as integers or integer strings.
+
+1. `POST /subscriptions/:id/refund` with `{ "payment_transaction_id"?, "amount"? | "prorated": true, "reason"? }`.
+   - Without `payment_transaction_id` the latest settled payment is refunded. Without `amount` the rest of that payment is refunded; `prorated: true` refunds the unused part of the cycle the payment covered.
+   - The amount is reserved against the payment for 5 minutes. A request above what is left (`refundable_units`) gets `422`; the database refuses a reservation that a parallel request already filled (`409`).
+   - `202 Accepted`: `{ refund, step, transaction_xdr, network_passphrase, merchant_address, submit_url, cancel_url }`. `step` is `approve` when the merchant's allowance to the Orbit contract is too small (a token `approve` for the amount), otherwise `refund`.
+2. Sign `transaction_xdr` with the merchant wallet and `POST /refunds/:id/submit` with `{ "signed_xdr": "..." }`. An approval is answered with `step: "refund"` and the refund transaction; sign and submit that too. A refund you submitted yourself is reported with `{ "tx_hash": "..." }`.
+   - `200 OK`: the transaction succeeded and its `subscriber_refunded` event names the expected token, merchant, customer and amount. Only then is the refund `confirmed`, the `subscription.refund` audit entry and a negative `refund` tax record written, and `payment.refunded` sent (with `refund_amount_units` and `transaction_hash`).
+   - `202 Accepted`: submitted but not confirmed yet; call again with the returned `tx_hash`.
+   - `422`: the transaction failed or does not match; the refund is `failed` and its reservation released.
+
+`POST /refunds/:id/cancel` releases a refund that was not submitted. Confirmed refunds appear as negative `refunded` rows in `/reports/transactions/export`, and GraphQL `analytics` reports `refunds`, `refundedAmount` and `netAmount`.
+
+### 5d. Dunning (#488)
+
+A failed pull puts the subscription in `past_due` and schedules the first step of the merchant's dunning workflow (`GET`/`PUT /dunning/workflow`; without a saved one, the default Day 1 / 3 / 5 / 7). Due steps run every `DUNNING_INTERVAL_MS` while `RECURRING_PULLS_ENABLED=true`, and when the merchant calls `POST /dunning/process`.
+
+- **The pull.** A step with `retry_pull`, and always the final step, asks the recurring pull worker to charge the failed billing cycle again. It uses the same leased, locked execution row as automatic pulls: a stored transaction is checked on-chain before anything new is sent, so a cycle is never charged twice.
+- **Recovered.** If the cycle is paid, the subscription returns to `active` with `dunning_status: recovered`, and `dunning.recovered` is sent.
+- **Failed.** Only a pull that really failed moves to the next step. `dunning.attempt_failed` then carries the `reason` and `transaction_hash`. A step without `retry_pull` sends `dunning.reminder_sent` instead.
+- **Deferred.** When no pull could be made (the worker is disabled, or the cycle is in flight or locked), the step is deferred to the next run and nothing is sent.
+- **Emails.** Each step's email is sent to the address the customer gave at checkout (`metadata.customer_email`). This needs the merchant's `notification_email`, plus `RESEND_API_KEY` and `NOTIFICATION_FROM_EMAIL`. Each result and webhook reports whether the email went out, and if not, why.
+- **Final attempt.** When the final pull fails, the subscription is `cancelled` (`dunning_status: exhausted`) and no further pull is made. The vault is not touched: its USDC stays the customer's. The cancellation email tells the customer this, with a link to the portal where they can close the vault. `subscription.cancelled` carries `vault: { state: "open", funds: "remain_with_customer", close_via: "customer_portal" }`.
+- **No grace discount.** The builder no longer offers one: the contract always pulls the plan's fixed amount, so a discount could not be applied. A step saved earlier as `grace_discount` runs as a recovery-link step, with copy that promises no discount.
 
 ---
 

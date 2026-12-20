@@ -497,7 +497,14 @@ const createRecurringPullWorker = ({
     // execution of the current billing cycle, so a cycle is never charged twice:
     // a stored transaction hash is checked on-chain first; SUCCESS is settled by
     // polling that hash (no new pull), an unknown outcome is refused.
-    const requestPull = async (subscriptionId, { minIntervalSeconds = opts.customerRetryIntervalSeconds } = {}) => {
+    // #488: dunning passes resumeInFlight so a cycle the worker left in 'retry' (or
+    // with an expired lease) is resumed through the same atomic claim, which
+    // refuses a cycle that is not due or still locked and polls a stored hash
+    // instead of pulling again.
+    const requestPull = async (subscriptionId, {
+        minIntervalSeconds = opts.customerRetryIntervalSeconds,
+        resumeInFlight = false,
+    } = {}) => {
         if (typeof store.getSubscriptionForPull !== 'function' || typeof store.rearmFailedCycle !== 'function') {
             throw new Error('Recurring pull store does not support customer retries');
         }
@@ -516,7 +523,9 @@ const createRecurringPullWorker = ({
 
         const cycle = await store.getCycle(cycleKey);
         if (cycle?.state === 'settled') return { status: 'already_settled' };
-        if (cycle && cycle.state !== 'failed') return { status: 'in_progress' };
+        if (cycle && cycle.state !== 'failed') {
+            return resumeInFlight ? processSubscription(sub) : { status: 'in_progress' };
+        }
 
         let clearTransactionHash = false;
         const storedHash = cycle?.transaction_hash ?? null;
