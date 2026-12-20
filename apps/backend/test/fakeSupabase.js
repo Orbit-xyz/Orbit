@@ -1,7 +1,12 @@
 // Minimal in-memory stand-in for the Supabase query builder. Rows are stored as
 // plain objects; embedded relations (e.g. `plans` on a subscription) are stored
 // nested on the row so dotted filters like `plans.merchant_id` work.
-const get = (row, path) => path.split('.').reduce((value, key) => value?.[key], row);
+// Supports both dot paths (`metadata.key`) and PostgREST JSONB paths (`metadata->>key`).
+const get = (row, path) => {
+    // Convert PostgREST JSONB operators to dot-path: `col->>key` -> `col.key`
+    const normalised = path.replace(/->>?/g, '.');
+    return normalised.split('.').reduce((value, key) => value?.[key], row);
+};
 
 export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
     const tables = Object.fromEntries(Object.entries(seed).map(([name, rows]) => [name, rows.map((r) => ({ ...r }))]));
@@ -12,6 +17,7 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
 
     function from(table) {
         const filters = [];
+        const sorts = [];
         let op = 'select';
         let payload = null;
         let upsertConflict = null;
@@ -39,7 +45,7 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
                 }
                 return { data: out, error: null };
             }
-            const selected = rows.filter(matches);
+            let selected = rows.filter(matches);
             if (op === 'update') {
                 for (const row of selected) Object.assign(row, payload);
                 return { data: selected, error: null };
@@ -47,6 +53,18 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
             if (op === 'delete') {
                 tables[table] = rows.filter((row) => !selected.includes(row));
                 return { data: selected, error: null };
+            }
+            // Apply sorts before pagination
+            if (sorts.length) {
+                selected = [...selected].sort((a, b) => {
+                    for (const { path, ascending } of sorts) {
+                        const av = get(a, path);
+                        const bv = get(b, path);
+                        const cmp = av < bv ? -1 : av > bv ? 1 : 0;
+                        if (cmp !== 0) return ascending ? cmp : -cmp;
+                    }
+                    return 0;
+                });
             }
             const page = selected.slice(offset);
             return { data: limit === null ? page : page.slice(0, limit), error: null };
@@ -67,7 +85,7 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
             lte: (path, value) => { filters.push((row) => get(row, path) <= value); return builder; },
             in: (path, values) => { filters.push((row) => values.includes(get(row, path))); return builder; },
             is: (path, value) => { filters.push((row) => (get(row, path) ?? null) === value); return builder; },
-            order: () => builder,
+            order: (path, { ascending = true } = {}) => { sorts.push({ path, ascending }); return builder; },
             limit: (n) => { limit = n; return builder; },
             range: (from, to) => { offset = from; limit = to - from + 1; return builder; },
             maybeSingle: async () => {

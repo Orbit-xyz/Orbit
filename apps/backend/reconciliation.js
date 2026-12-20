@@ -348,6 +348,8 @@ const createReconciler = ({
             if (result?.reported) metrics.terms_mismatches += 1;
         });
         if (skipped) metrics.skipped_locked += 1;
+    };
+
     // #500: reports and MRR use agreed_usdc_amount, so keep it equal to what the vault
     // charges. Rows without one (fiat plans, pending promotions) are left alone.
     const alignAgreedAmount = async (metrics, sub, vaultAmount) => {
