@@ -53,6 +53,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `RECURRING_PULLS_ENABLED` | Starts the recurring pull daemon only when explicitly set to `true`; requires the relayer and the recurring-pull migration | `false` |
 | `RECURRING_PULL_SIGNER_URL` | HTTPS endpoint for the merchant-controlled signer/HSM gateway; receives a scoped pull authorization, never a private key | `https://signer.example/sign` |
 | `RECURRING_PULL_SIGNER_TOKEN` | Bearer token used to authenticate requests to the configured signer | `******` |
+| `DUNNING_INTERVAL_MS` | How often due dunning steps run while the recurring pull worker is enabled (#488) | `3600000` |
 | `RECURRING_PULL_INTERVAL_MS` | Delay between daemon scans (defaults to 30000 ms) | `30000` |
 | `RECURRING_PULL_MAX_ATTEMPTS` | Maximum submission attempts per cycle, including the first attempt (defaults to 4) | `4` |
 | `RELAYER_RATE_LIMIT_MAX` / `RELAYER_RATE_LIMIT_WINDOW_MS` | Relay requests allowed per merchant per window (defaults to 10 per 60000 ms) | `10` |
@@ -676,6 +677,18 @@ A refund moves tokens on-chain with the contract's `refund_subscriber`, which pu
    - `422`: the transaction failed or does not match; the refund is `failed` and its reservation released.
 
 `POST /refunds/:id/cancel` releases a refund that was not submitted. Confirmed refunds appear as negative `refunded` rows in `/reports/transactions/export`, and GraphQL `analytics` reports `refunds`, `refundedAmount` and `netAmount`.
+
+### 5d. Dunning (#488)
+
+A failed pull puts the subscription in `past_due` and schedules the first step of the merchant's dunning workflow (`GET`/`PUT /dunning/workflow`; without a saved one, the default Day 1 / 3 / 5 / 7). Due steps run every `DUNNING_INTERVAL_MS` while `RECURRING_PULLS_ENABLED=true`, and when the merchant calls `POST /dunning/process`.
+
+- **The pull.** A step with `retry_pull`, and always the final step, asks the recurring pull worker to charge the failed billing cycle again. It uses the same leased, locked execution row as automatic pulls: a stored transaction is checked on-chain before anything new is sent, so a cycle is never charged twice.
+- **Recovered.** If the cycle is paid, the subscription returns to `active` with `dunning_status: recovered`, and `dunning.recovered` is sent.
+- **Failed.** Only a pull that really failed moves to the next step. `dunning.attempt_failed` then carries the `reason` and `transaction_hash`. A step without `retry_pull` sends `dunning.reminder_sent` instead.
+- **Deferred.** When no pull could be made (the worker is disabled, or the cycle is in flight or locked), the step is deferred to the next run and nothing is sent.
+- **Emails.** Each step's email is sent to the address the customer gave at checkout (`metadata.customer_email`). This needs the merchant's `notification_email`, plus `RESEND_API_KEY` and `NOTIFICATION_FROM_EMAIL`. Each result and webhook reports whether the email went out, and if not, why.
+- **Final attempt.** When the final pull fails, the subscription is `cancelled` (`dunning_status: exhausted`) and no further pull is made. The vault is not touched: its USDC stays the customer's. The cancellation email tells the customer this, with a link to the portal where they can close the vault. `subscription.cancelled` carries `vault: { state: "open", funds: "remain_with_customer", close_via: "customer_portal" }`.
+- **No grace discount.** The builder no longer offers one: the contract always pulls the plan's fixed amount, so a discount could not be applied. A step saved earlier as `grace_discount` runs as a recovery-link step, with copy that promises no discount.
 
 ---
 

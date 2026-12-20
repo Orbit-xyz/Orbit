@@ -2,12 +2,14 @@ const { sendServerError } = require('./server-error');
 const { z } = require('zod');
 
 // Default cadence matches the original fixed schedule: Day 1 / 3 / 5 / 7.
-const STEP_TYPES = ['polite_reminder', 'urgent_notice', 'grace_discount', 'recovery_link', 'final_attempt'];
+// A grace discount cannot be applied: the vault is pulled for the plan's fixed
+// on-chain amount, so the builder no longer offers one (#488).
+const STEP_TYPES = ['polite_reminder', 'urgent_notice', 'recovery_link', 'final_attempt'];
 const MAX_STEPS = 10;
 const MAX_DAY = 30;
 const MAX_TEMPLATE_LENGTH = 5000;
 
-const PLACEHOLDERS = ['merchant_name', 'plan_name', 'amount', 'customer_wallet', 'recovery_url', 'day', 'discount_pct'];
+const PLACEHOLDERS = ['merchant_name', 'plan_name', 'amount', 'customer_wallet', 'recovery_url', 'day'];
 
 const DEFAULT_WORKFLOW_STEPS = [
     {
@@ -21,14 +23,14 @@ const DEFAULT_WORKFLOW_STEPS = [
         email_body: 'Your {{plan_name}} subscription is still past due. Please update your payment method today: {{recovery_url}}',
     },
     {
-        day: 5, retry_pull: true, step_type: 'grace_discount', grace_discount_pct: 10,
-        email_subject: 'A 10% grace discount on {{plan_name}}',
-        email_body: 'Pay within the next two days and receive {{discount_pct}}% off your outstanding balance: {{recovery_url}}',
+        day: 5, retry_pull: true, step_type: 'recovery_link',
+        email_subject: 'Your {{plan_name}} payment is still outstanding',
+        email_body: 'We still could not collect {{amount}} for {{plan_name}}. Top up your wallet and we will try again in two days, or pay now: {{recovery_url}}',
     },
     {
         day: 7, retry_pull: true, step_type: 'final_attempt',
-        email_subject: 'Final notice for {{plan_name}}',
-        email_body: 'This is our final attempt to collect your payment. If it fails, your subscription will be cancelled.',
+        email_subject: 'Your {{plan_name}} subscription has been cancelled',
+        email_body: 'We made a final attempt to collect {{amount}} for {{plan_name}} and it failed, so {{merchant_name}} has cancelled your subscription.',
     },
 ];
 
@@ -36,7 +38,6 @@ const stepSchema = z.object({
     day: z.number().int().min(1).max(MAX_DAY),
     retry_pull: z.boolean(),
     step_type: z.enum(STEP_TYPES),
-    grace_discount_pct: z.number().min(0).max(100).optional(),
     email_subject: z.string().min(1).max(200),
     email_body: z.string().min(1).max(MAX_TEMPLATE_LENGTH),
 });
@@ -60,8 +61,8 @@ const validateWorkflowSteps = (steps) => {
         if (i > 0 && step.day <= steps[i - 1].day) {
             errors.push(`step ${i + 1} must run after step ${i} (days must strictly increase)`);
         }
-        if (step.step_type === 'grace_discount' && step.grace_discount_pct === undefined) {
-            errors.push(`step ${i + 1} is a grace discount and needs grace_discount_pct`);
+        if (step.step_type === 'final_attempt' && !step.retry_pull) {
+            errors.push(`step ${i + 1} is a final_attempt and must retry the pull`);
         }
         for (const field of ['email_subject', 'email_body']) {
             const unknown = findUnknownPlaceholders(step[field]);

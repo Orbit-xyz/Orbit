@@ -46,7 +46,7 @@ const {
 const { registerComplianceRoutes } = require('./compliance');
 const { registerDomainRoutes } = require('./domains');
 const { registerGiftPassRoutes } = require('./gift-passes');
-const { registerDunningWorkflowRoutes, loadDunningWorkflow } = require('./dunning-workflow');
+const { registerDunningWorkflowRoutes } = require('./dunning-workflow');
 const { registerSigningSessionRoutes } = require('./signing-sessions');
 const { registerTransactionExportRoute, confirmedSettlementAmount } = require('./transaction-report');
 const { registerCustomerPortalRoutes } = require('./customer-portal');
@@ -1268,13 +1268,12 @@ app.post('/dunning/process', authenticateMerchant, async (req, res) => {
     try {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-        const merchant_id = req.merchant.id;
-        // Use the merchant's saved dunning workflow when one exists (#190)
-        const workflow = await loadDunningWorkflow(supabase, merchant_id);
+        // The merchant's saved dunning workflow applies (#190). Retries pull through
+        // the recurring pull worker (#488); without it every due step is deferred.
         const result = await processDunningRetries(supabase, {
-            merchantId: merchant_id,
+            merchantId: req.merchant.id,
             fetchImpl: app.locals.fetchImpl,
-            workflowSteps: workflow?.steps || null,
+            requestPull: app.locals.recurringPullRequester?.requestPull ?? null,
         });
         res.status(200).json(result);
     } catch (err) {
@@ -2024,6 +2023,15 @@ function startServer() {
             app.locals.recurringPullWorker = startRecurringPullWorker(recurringPullWorker, {
                 intervalMs: Number(process.env.RECURRING_PULL_INTERVAL_MS) || undefined,
             });
+            // #488: run every merchant's due dunning steps on a schedule.
+            const dunningIntervalMs = Number(process.env.DUNNING_INTERVAL_MS) || 60 * 60 * 1000;
+            app.locals.dunningRunner = setInterval(() => {
+                processDunningRetries(oracleSupabase, {
+                    fetchImpl: app.locals.fetchImpl,
+                    requestPull: recurringPullWorker.requestPull,
+                }).catch((error) => console.error('Dunning run failed:', error.message));
+            }, dunningIntervalMs);
+            app.locals.dunningRunner.unref?.();
         }
     } else {
         console.warn("Oracle worker not started: Supabase client not initialized");

@@ -3,7 +3,6 @@
 export type DunningStepType =
   | "polite_reminder"
   | "urgent_notice"
-  | "grace_discount"
   | "recovery_link"
   | "final_attempt";
 
@@ -11,7 +10,6 @@ export interface DunningStep {
   day: number;
   retry_pull: boolean;
   step_type: DunningStepType;
-  grace_discount_pct?: number;
   email_subject: string;
   email_body: string;
 }
@@ -33,7 +31,6 @@ export const MAX_DUNNING_STEPS = 10;
 export const STEP_TYPE_LABELS: Record<DunningStepType, string> = {
   polite_reminder: "Polite reminder",
   urgent_notice: "Urgent notice",
-  grace_discount: "Grace discount",
   recovery_link: "Recovery payment link",
   final_attempt: "Final attempt (cancels on failure)",
 };
@@ -45,7 +42,6 @@ export const PLACEHOLDERS = [
   "customer_wallet",
   "recovery_url",
   "day",
-  "discount_pct",
 ] as const;
 
 // Mirrors the backend default: Day 1 / 3 / 5 / 7.
@@ -69,19 +65,18 @@ export const DEFAULT_DUNNING_STEPS: DunningStep[] = [
   {
     day: 5,
     retry_pull: true,
-    step_type: "grace_discount",
-    grace_discount_pct: 10,
-    email_subject: "A 10% grace discount on {{plan_name}}",
+    step_type: "recovery_link",
+    email_subject: "Your {{plan_name}} payment is still outstanding",
     email_body:
-      "Pay within the next two days and receive {{discount_pct}}% off your outstanding balance: {{recovery_url}}",
+      "We still could not collect {{amount}} for {{plan_name}}. Top up your wallet and we will try again in two days, or pay now: {{recovery_url}}",
   },
   {
     day: 7,
     retry_pull: true,
     step_type: "final_attempt",
-    email_subject: "Final notice for {{plan_name}}",
+    email_subject: "Your {{plan_name}} subscription has been cancelled",
     email_body:
-      "This is our final attempt to collect your payment. If it fails, your subscription will be cancelled.",
+      "We made a final attempt to collect {{amount}} for {{plan_name}} and it failed, so {{merchant_name}} has cancelled your subscription.",
   },
 ];
 
@@ -92,7 +87,6 @@ const SAMPLE_VARIABLES: Record<string, string> = {
   customer_wallet: "GABC...XYZ",
   recovery_url: "https://useorbit.xyz/pay/plan?recovery=true",
   day: "3",
-  discount_pct: "10",
 };
 
 export function findUnknownPlaceholders(text: string): string[] {
@@ -126,11 +120,8 @@ export function validateDunningSteps(steps: DunningStep[]): string[] {
     if (index > 0 && step.day <= steps[index - 1].day) {
       errors.push(`Step ${index + 1} must run after step ${index}.`);
     }
-    if (step.step_type === "grace_discount") {
-      const pct = step.grace_discount_pct;
-      if (pct === undefined || !Number.isFinite(pct) || pct < 0 || pct > 100) {
-        errors.push(`Step ${index + 1} needs a grace discount between 0% and 100%.`);
-      }
+    if (step.step_type === "final_attempt" && !step.retry_pull) {
+      errors.push(`Step ${index + 1} is a final attempt and must retry the payment.`);
     }
     if (!step.email_subject.trim()) errors.push(`Step ${index + 1} needs an email subject.`);
     if (!step.email_body.trim()) errors.push(`Step ${index + 1} needs an email body.`);
