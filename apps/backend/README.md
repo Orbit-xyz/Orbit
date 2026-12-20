@@ -61,6 +61,8 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `RELAYER_ALLOWED_TOKEN_CONTRACTS` | Comma-separated token contracts a sponsored vault may use and `approve` may be called on (defaults to `USDC_CONTRACT_ID`). With neither set, nothing is sponsored | `C...,C...` |
 | `RELAYER_ALLOWED_TRUSTLINE_ASSETS` | Comma-separated `CODE:ISSUER` assets a sponsored transaction may add a trustline for (defaults to none) | `USDC:GA5Z...` |
 | `RELAYER_SPONSOR_RATE_LIMIT_MAX` / `RELAYER_SPONSOR_RATE_LIMIT_WINDOW_MS` | `POST /api/relayer/sponsor` requests allowed per client IP per window (defaults to 5 per 60000 ms) | `5` |
+| `HANDOVER_IP_RATE_LIMIT_MAX` / `HANDOVER_IP_RATE_LIMIT_WINDOW_MS` | `POST /handover/sessions` requests allowed per client IP per window (defaults to 10 per 60000 ms). One IP can also hold at most 5 open sessions at once | `10` |
+| `HANDOVER_PLAN_RATE_LIMIT_MAX` / `HANDOVER_PLAN_RATE_LIMIT_WINDOW_MS` | `POST /handover/sessions` requests allowed per plan per window (defaults to 60 per 60000 ms) | `60` |
 | `ORACLE_SYNC_INTERVAL_MS` | Background worker refresh interval for the fiat → USDC rate cache (defaults to 300000 = 5 min) | `300000` |
 | `ORACLE_SLIPPAGE_TOLERANCE_BPS` | Maximum rate movement from a subscription's quoted rate that a fiat pull may settle at (defaults to 200 = 2%) | `200` |
 | `ORACLE_FETCH_TIMEOUT_MS` | Price feed request timeout in milliseconds (defaults to 6000) | `6000` |
