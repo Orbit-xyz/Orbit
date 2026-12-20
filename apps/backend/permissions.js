@@ -138,6 +138,15 @@ const ROUTE_PERMISSIONS = Object.freeze({
 
     'GET /analytics/cohorts': 'viewer',
     'GET /churn-surveys': 'viewer',
+    'GET /api/notifications': 'viewer',
+    'GET /api/notifications/unread-count': 'viewer',
+    'POST /api/notifications/mark-read': 'developer',
+    'DELETE /api/notifications/:notification_id': 'developer',
+    'GET /api/notifications/preferences': 'viewer',
+    'POST /api/notifications/preferences': 'admin',
+    'GET /api/churn-survey/aggregates': 'viewer',
+    'GET /api/churn-survey/export': 'viewer',
+    'GET /api/churn-survey/responses-by-reason': 'viewer',
     'GET /billing/unified-summary': 'viewer',
     'GET /reports/transactions/export': 'viewer',
 
