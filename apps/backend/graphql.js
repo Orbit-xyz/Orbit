@@ -51,7 +51,7 @@ const typeDefs = parse(`
   input Pagination { limit: Int = 50, offset: Int = 0 }
   input Timeframe { from: String!, to: String! }
   type SubscriptionPage { nodes: [Subscription!]!, total: Int!, limit: Int!, offset: Int! }
-  type Analytics { activeSubscribers: Int!, settledPayments: Int!, settledAmount: String!, from: String!, to: String! }
+  type Analytics { activeSubscribers: Int!, settledPayments: Int!, settledAmount: String!, refunds: Int!, refundedAmount: String!, netAmount: String!, from: String!, to: String! }
   type PaymentSettlement {
     id: ID!
     merchantId: ID!
@@ -248,7 +248,14 @@ const resolvers = {
             const { data } = await rows(ctx.supabase.rpc('merchant_analytics', {
                 p_merchant_id: ctx.merchant.id, p_from: from.toISOString(), p_to: to.toISOString(),
             }));
-            return { ...data, from: from.toISOString(), to: to.toISOString() };
+            return {
+                refunds: 0,
+                refundedAmount: '0',
+                netAmount: data?.settledAmount ?? '0',
+                ...data,
+                from: from.toISOString(),
+                to: to.toISOString(),
+            };
         },
     },
     Merchant: {

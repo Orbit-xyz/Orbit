@@ -123,6 +123,10 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `POST` | `/subscriptions/:id/cancel` | API key | Request a cancellation: an unsigned `merchant_cancel_vault` transaction (`202`), or `200` when no vault needs closing |
 | `POST` | `/subscriptions/:id/cancel/submit` | API key | Submit the signed transaction (`signed_xdr`) or report its hash (`tx_hash`); cancels once the vault is gone |
 | `POST` | `/subscriptions/:id/cancel/abort` | API key | The signature was rejected: restore the previous status |
+| `POST` | `/subscriptions/:id/refund` | API key | Reserve a refund of a settled payment and return the unsigned `approve` or `refund_subscriber` transaction (`202`) |
+| `GET` | `/subscriptions/:id/refunds` | API key | List a subscription's refunds and their status |
+| `POST` | `/refunds/:id/submit` | API key | Submit a signed approval or refund (`signed_xdr`), or report a hash (`tx_hash`); confirms once the on-chain refund is verified |
+| `POST` | `/refunds/:id/cancel` | API key | Release a refund that was never submitted |
 | `POST` | `/subscriptions/:id/balance-reminder` | API key | Email an at-risk subscriber a top-up link (24h cooldown per subscription) |
 | `POST` | `/api-keys` | API key | Create an API key (secret shown once) |
 | `GET` | `/api-keys` | API key | List the merchant's API keys |
@@ -655,6 +659,23 @@ curl -X POST http://localhost:3001/subscriptions/$ID/cancel -H "Authorization: B
 curl -X POST http://localhost:3001/subscriptions/$ID/cancel/submit -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" -d '{"signed_xdr":"<signed XDR>"}'
 ```
+
+### 5c. Refunding a payment (#487)
+
+A refund moves tokens on-chain with the contract's `refund_subscriber`, which pulls them from the merchant wallet with `transfer_from`. The merchant signs every transaction; nothing reports a refund until it is confirmed.
+
+**Amounts are raw token units everywhere in the refund API**: USDC has 7 decimals, so `1 USDC = 10000000`. This is the unit of `plans.usdc_amount` and `payment_transactions.amount_usdc_units`. Send amounts as integers or integer strings.
+
+1. `POST /subscriptions/:id/refund` with `{ "payment_transaction_id"?, "amount"? | "prorated": true, "reason"? }`.
+   - Without `payment_transaction_id` the latest settled payment is refunded. Without `amount` the rest of that payment is refunded; `prorated: true` refunds the unused part of the cycle the payment covered.
+   - The amount is reserved against the payment for 5 minutes. A request above what is left (`refundable_units`) gets `422`; the database refuses a reservation that a parallel request already filled (`409`).
+   - `202 Accepted`: `{ refund, step, transaction_xdr, network_passphrase, merchant_address, submit_url, cancel_url }`. `step` is `approve` when the merchant's allowance to the Orbit contract is too small (a token `approve` for the amount), otherwise `refund`.
+2. Sign `transaction_xdr` with the merchant wallet and `POST /refunds/:id/submit` with `{ "signed_xdr": "..." }`. An approval is answered with `step: "refund"` and the refund transaction; sign and submit that too. A refund you submitted yourself is reported with `{ "tx_hash": "..." }`.
+   - `200 OK`: the transaction succeeded and its `subscriber_refunded` event names the expected token, merchant, customer and amount. Only then is the refund `confirmed`, the `subscription.refund` audit entry and a negative `refund` tax record written, and `payment.refunded` sent (with `refund_amount_units` and `transaction_hash`).
+   - `202 Accepted`: submitted but not confirmed yet; call again with the returned `tx_hash`.
+   - `422`: the transaction failed or does not match; the refund is `failed` and its reservation released.
+
+`POST /refunds/:id/cancel` releases a refund that was not submitted. Confirmed refunds appear as negative `refunded` rows in `/reports/transactions/export`, and GraphQL `analytics` reports `refunds`, `refundedAmount` and `netAmount`.
 
 ---
 

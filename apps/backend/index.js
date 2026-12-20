@@ -130,6 +130,7 @@ const {
 const { registerPlanRoutes } = require('./routes/plans');
 const { registerSubscriptionRoutes } = require('./routes/subscriptions');
 const { createMerchantCancellation, registerMerchantCancellationRoutes } = require('./merchant-cancellation');
+const { createRefunds, registerRefundRoutes } = require('./refunds');
 const { registerRateRoutes } = require('./routes/rates');
 const { registerRelayRoutes } = require('./routes/relay');
 
@@ -466,6 +467,17 @@ registerMerchantCancellationRoutes(app, {
         getCredentialService: () => credentialService,
         getFetchImpl: () => app.locals.fetchImpl,
         getEventBus: () => app.locals.paymentEventBus,
+        pollTimeoutMs: () => app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
+        pollIntervalMs: () => app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
+    }),
+});
+registerRefundRoutes(app, {
+    getSupabase,
+    authenticateMerchant,
+    refunds: createRefunds({
+        getSorobanServer,
+        waitForTransaction,
+        getFetchImpl: () => app.locals.fetchImpl,
         pollTimeoutMs: () => app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
         pollIntervalMs: () => app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
     }),

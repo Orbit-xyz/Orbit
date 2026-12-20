@@ -23,7 +23,7 @@ function parseExportFilters(query) {
     if (query?.plan_id !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(query.plan_id)) {
         throw new Error('plan_id must be a UUID');
     }
-    if (query?.status !== undefined && query.status !== 'settled') throw new Error('status must be settled');
+    if (query?.status !== undefined && !['settled', 'refunded'].includes(query.status)) throw new Error('status must be settled or refunded');
     return { start, end, planId: query?.plan_id || null, status: query?.status || null };
 }
 
@@ -40,11 +40,25 @@ function buildExportQuery(merchantId, filters) {
     }
     if (filters.planId) bind('plan_id =', filters.planId);
     if (filters.status) bind('status =', filters.status);
+    // Confirmed refunds (#487) are listed as negative 'refunded' rows, so the
+    // report adds up to the merchant's net revenue.
     return {
-        text: `SELECT id AS transaction_id, subscription_id, plan_id, customer_wallet_address AS customer_wallet,
-                     amount_usdc_units, status, tx_hash AS transaction_hash, settled_at
-                 FROM payment_transactions WHERE ${conditions.join(' AND ')}
-                 ORDER BY settled_at DESC, id DESC`,
+        text: `SELECT transaction_id, subscription_id, plan_id, customer_wallet,
+                     amount_usdc_units, status, transaction_hash, settled_at
+                 FROM (
+                     SELECT id AS transaction_id, merchant_id, subscription_id, plan_id,
+                            customer_wallet_address AS customer_wallet, amount_usdc_units, status,
+                            tx_hash AS transaction_hash, settled_at
+                       FROM payment_transactions
+                     UNION ALL
+                     SELECT r.id, r.merchant_id, r.subscription_id, p.plan_id,
+                            r.customer_wallet_address, -r.amount_usdc_units, 'refunded',
+                            r.tx_hash, r.confirmed_at
+                       FROM payment_refunds r JOIN payment_transactions p ON p.id = r.payment_transaction_id
+                      WHERE r.status = 'confirmed'
+                 ) AS ledger
+                 WHERE ${conditions.join(' AND ')}
+                 ORDER BY settled_at DESC, transaction_id DESC`,
         values,
     };
 }
