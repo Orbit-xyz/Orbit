@@ -66,6 +66,9 @@ import { NotificationToasts } from "./notification-toasts";
 import { DOCS_URL } from "@/lib/links";
 import { isDemoModeSession } from "@/lib/demo-mode";
 import { ORBIT_API_URL, fetchPlans } from "@/lib/api";
+import { getWalletAdapter } from "@/lib/wallet-adapters";
+import { Horizon, TransactionBuilder } from "@stellar/stellar-sdk";
+import { HORIZON_URL, STELLAR_NETWORK, STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
 export function DashboardShell() {
   const t = useTranslations("Dashboard");
@@ -307,7 +310,7 @@ export function DashboardShell() {
   };
 
   const requestTestnetFaucet = async () => {
-    if (!user.walletAddress || activeNetwork !== "stellar-testnet") return;
+    if (!user.walletAddress || !user.walletProvider || STELLAR_NETWORK !== "TESTNET" || activeNetwork !== "stellar-testnet") return;
     setFaucetBusy(true);
     setFaucetStatus("Funding XLM and USDC...");
     try {
@@ -318,6 +321,14 @@ export function DashboardShell() {
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "Faucet request failed");
+      if (body.trustline?.transaction_xdr) {
+        const signedXdr = await getWalletAdapter(user.walletProvider).signTransaction(
+          body.trustline.transaction_xdr,
+          { address: user.walletAddress, networkPassphrase: STELLAR_NETWORK_PASSPHRASE },
+        );
+        const transaction = TransactionBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE);
+        await new Horizon.Server(HORIZON_URL).submitTransaction(transaction);
+      }
       setFaucetStatus("Testnet funds requested");
       window.dispatchEvent(new CustomEvent("orbit:balance-refresh"));
       setTimeout(() => setFaucetStatus(null), 3000);
@@ -621,7 +632,7 @@ export function DashboardShell() {
                 </div>
               )}
             </div>
-            {activeNetwork === "stellar-testnet" && (
+            {STELLAR_NETWORK === "TESTNET" && activeNetwork === "stellar-testnet" && (
               <button
                 type="button"
                 onClick={requestTestnetFaucet}

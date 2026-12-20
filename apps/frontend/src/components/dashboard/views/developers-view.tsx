@@ -1525,7 +1525,7 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
 
       <ContractEventStream />
 
-      <ApiPlayground keys={keys} />
+      <ApiPlayground />
       {/* Modals & Drawers */}
       <CreateApiKeyModal
         isOpen={isCreateKeyModalOpen}

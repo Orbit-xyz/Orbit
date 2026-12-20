@@ -1,9 +1,9 @@
 import { Account, BASE_FEE, Memo, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { MultisigProposal, MultisigSigner } from "@/components/dashboard/dashboard-types";
 import { hashString } from "@/lib/utils";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
-export const ORBIT_NETWORK_PASSPHRASE =
-  process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || "Test SDF Network ; September 2015";
+export const ORBIT_NETWORK_PASSPHRASE = STELLAR_NETWORK_PASSPHRASE;
 
 /**
  * Demo proposals used to bootstrap the coordination room. Real deployments

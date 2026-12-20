@@ -163,10 +163,11 @@ const WIDGET_PUBLIC_PATH_PREFIXES = [
     '/relay/sponsor-transaction',
     '/api/payment-links',
     '/api/coupons/validate',
-    '/health',
 ];
 app.use((req, res, next) => {
-    const isWidgetPublicRoute = WIDGET_PUBLIC_PATH_PREFIXES.some((prefix) => req.path.startsWith(prefix));
+    const isPublicHealthRoute = ['/health', '/health/live', '/health/ready'].includes(req.path);
+    const isWidgetPublicRoute = isPublicHealthRoute
+        || WIDGET_PUBLIC_PATH_PREFIXES.some((prefix) => req.path.startsWith(prefix));
     const corsOptions = isWidgetPublicRoute
         ? { origin: '*' }
         : {
@@ -267,11 +268,12 @@ registerPaymentLinkRoutes(app, getSupabase, authenticateMerchant);
 // Merchant notifications and churn survey routes (#446, #447)
 registerMerchantNotificationRoutes(app, getSupabase);
 registerChurnSurveyRoutes(app, getSupabase);
-// Testnet Friendbot + USDC trustline bootstrap for local development (#232);
-// not registered at all when NODE_ENV=production
+// Testnet Friendbot + unsigned USDC trustline setup is opt-in and testnet-only (#515).
 registerDevFundingRoutes(app, {
     getFetch: () => app.locals.fetchImpl,
     getHorizonServer: () => app.locals.devHorizonServer,
+    store: rateLimitStore,
+    windowMs: RATE_LIMIT_WINDOW_MS,
 });
 
 // Allows tests to inject a mock Soroban RPC server instead of hitting testnet

@@ -6,7 +6,8 @@ import { formatStreamBalance } from "@/lib/stream-balance";
 import { ORBIT_API_URL, merchantRequestHeaders } from "@/lib/api";
 import type { PayrollStream } from "@/components/dashboard/views/streaming-payroll-panel";
 import { signTransaction } from "@stellar/freighter-api";
-import { Contract, Networks, TransactionBuilder, BASE_FEE, nativeToScVal, rpc } from "@stellar/stellar-sdk";
+import { Contract, TransactionBuilder, BASE_FEE, nativeToScVal, rpc } from "@stellar/stellar-sdk";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
 interface ClaimStreamDrawerProps {
   stream: PayrollStream;
@@ -65,7 +66,7 @@ export function ClaimStreamDrawer({
       } else {
         const contractId = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID;
         const rpcUrl = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
-        const networkPassphrase = process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+        const networkPassphrase = STELLAR_NETWORK_PASSPHRASE;
         if (!contractId) throw new Error("NEXT_PUBLIC_ORBIT_CONTRACT_ID is not configured");
         const server = new rpc.Server(rpcUrl);
         const account = await server.getAccount(address);

@@ -3,7 +3,6 @@ import {
   BASE_FEE,
   Contract,
   Horizon,
-  Networks,
   TransactionBuilder,
   nativeToScVal,
   rpc,
@@ -11,6 +10,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { getWalletAdapter, type WalletProvider } from "@/lib/wallet-adapters";
+import { HORIZON_URL, STELLAR_NETWORK } from "@/lib/stellar-network";
 import type { PayrollRecipient } from "@/components/dashboard/dashboard-types";
 import {
   ORBIT_CONTRACT_ID,
@@ -20,8 +20,7 @@ import {
   encodeSplits,
 } from "@/lib/payroll-simulation";
 
-const HORIZON_URL = process.env.NEXT_PUBLIC_HORIZON_URL || "https://horizon-testnet.stellar.org";
-const EXPLORER_URL = process.env.NEXT_PUBLIC_STELLAR_NETWORK === "PUBLIC"
+const EXPLORER_URL = STELLAR_NETWORK === "PUBLIC"
   ? "https://stellar.expert/explorer/public"
   : "https://stellar.expert/explorer/testnet";
 
@@ -210,5 +209,5 @@ export function payrollExplorerUrl(hash: string): string {
 }
 
 export function payrollNetworkPassphrase(): string {
-  return SIMULATION_NETWORK_PASSPHRASE || Networks.TESTNET;
+  return SIMULATION_NETWORK_PASSPHRASE;
 }

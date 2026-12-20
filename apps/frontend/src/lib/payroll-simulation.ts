@@ -14,13 +14,13 @@ import type {
 } from "@/components/dashboard/dashboard-types";
 import { USDC_DECIMALS } from "@/lib/usdc";
 import { hashString } from "@/lib/utils";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
 export const SOROBAN_RPC_URL =
   process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
 export const ORBIT_CONTRACT_ID = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID || "";
 export const USDC_CONTRACT_ID = process.env.NEXT_PUBLIC_USDC_CONTRACT_ID || "";
-export const SIMULATION_NETWORK_PASSPHRASE =
-  process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || "Test SDF Network ; September 2015";
+export const SIMULATION_NETWORK_PASSPHRASE = STELLAR_NETWORK_PASSPHRASE;
 
 /** Practical ceiling on the CPU instructions a Soroban ledger will accept. */
 export const MAX_CPU_INSTRUCTIONS = 100_000_000;

@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import type { MultisigProposal, MultisigSigner } from "../dashboard-types";
 import { connectFreighter } from "@/lib/freighter";
+import { STELLAR_NETWORK } from "@/lib/stellar-network";
 import {
   ORBIT_NETWORK_PASSPHRASE,
   approvedSigners,
@@ -606,7 +607,7 @@ export function MultisigView() {
                   <div className="rounded-lg bg-neutral-900 text-white p-3.5 text-[11px] font-mono flex items-center justify-between gap-3">
                     <span className="truncate">{isPending ? "Pending on Stellar · tx" : "Confirmed on Stellar · tx"} {proposal.txHash}</span>
                     <a
-                      href={`${process.env.NEXT_PUBLIC_STELLAR_NETWORK === "PUBLIC" ? "https://stellar.expert/explorer/public" : "https://stellar.expert/explorer/testnet"}/tx/${proposal.txHash}`}
+                      href={`${STELLAR_NETWORK === "PUBLIC" ? "https://stellar.expert/explorer/public" : "https://stellar.expert/explorer/testnet"}/tx/${proposal.txHash}`}
                       target="_blank"
                       rel="noreferrer"
                       className="inline-flex items-center gap-1 text-neutral-300 hover:text-white shrink-0"
