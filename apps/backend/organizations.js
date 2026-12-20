@@ -161,6 +161,13 @@ function registerOrganizationRoutes(app, getSupabase, authenticateMerchant) {
             if (!canManage(req.organizationMember.role, target.role)) return res.status(403).json({ error: 'Cannot remove a peer or higher role' });
             const { error } = await getSupabase().from('organization_members').delete().eq('id', target.id);
             if (error) throw error;
+            // A removed member's keys stop working immediately (#486).
+            const { error: revokeError } = await getSupabase().from('api_keys')
+                .update({ revoked_at: new Date().toISOString() })
+                .eq('merchant_id', req.merchant.id)
+                .eq('organization_member_wallet', target.wallet_address)
+                .is('revoked_at', null);
+            if (revokeError) throw revokeError;
             res.status(204).send();
         } catch (error) { next(error); }
     });
@@ -184,6 +191,7 @@ function registerOrganizationRoutes(app, getSupabase, authenticateMerchant) {
                 name: parsed.data.name,
                 environment: parsed.data.environment,
                 organizationMemberWallet: member.wallet_address,
+                organizationId: req.organization.id,
             });
             if (error) throw error;
             res.set('Cache-Control', 'no-store');

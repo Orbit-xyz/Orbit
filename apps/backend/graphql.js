@@ -5,7 +5,7 @@ const { buildSubgraphSchema } = require('@apollo/subgraph');
 const { parse, GraphQLError } = require('graphql');
 const DataLoader = require('dataloader');
 const { Keypair, StrKey } = require('@stellar/stellar-sdk');
-const { parseApiKey, hashApiKey } = require('./apiKeys');
+const { parseApiKey, hashApiKey, resolveKeyRole } = require('./apiKeys');
 const { createRateLimiter } = require('./rateLimit');
 
 const typeDefs = parse(`
@@ -511,12 +511,20 @@ function registerGraphql(app, getSupabase, authenticateMerchant) {
                 }
                 if (!parsed) throw new Error('Authentication required');
                 const { data: key, error } = await supabase.from('api_keys')
-                    .select('key_prefix,environment,revoked_at,merchants(id,name,wallet_address)')
+                    .select('key_prefix,environment,revoked_at,organization_member_wallet,organization_id,merchants(id,name,wallet_address)')
                     .eq('key_hash', hashApiKey(token)).maybeSingle();
                 if (error || !key || key.revoked_at || !key.merchants ||
                     key.key_prefix !== parsed.prefix || key.environment !== parsed.environment) {
                     throw new Error('Invalid or revoked API key');
                 }
+                // A removed member's key cannot open the stream (#486); every
+                // remaining role may read the settlement feed.
+                const role = await resolveKeyRole(supabase, {
+                    merchantId: key.merchants.id,
+                    memberWallet: key.organization_member_wallet,
+                    organizationId: key.organization_id,
+                });
+                if (!role) throw new Error('Invalid or revoked API key');
                 ctx.extra.merchant = key.merchants;
             },
             context: (ctx) => ({

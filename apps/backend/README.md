@@ -189,6 +189,14 @@ curl -X DELETE http://localhost:3001/api-keys/<key id> -H "Authorization: Bearer
 
 `POST /api-keys` deliberately does not support `Idempotency-Key`, since replaying the response would require persisting the secret.
 
+### Organization roles
+
+Keys issued with `POST /organizations/:organizationId/api-keys` belong to one organization member and act with that member's role: `owner`, `admin`, `developer` or `viewer`. Merchant keys without a member, and wallet sessions, act as `owner`.
+
+- The role is loaded on every request, so a role change applies immediately, and removing a member revokes their keys (`401`).
+- Each merchant route declares the lowest role allowed to call it in [`permissions.js`](permissions.js). Viewers can only read; developers can also manage webhooks, alert channels, usage records and pulls; admins can also change plans, coupons, subscriptions, refunds, dunning and the team; only owners can create or revoke merchant keys, change payout splits, erase data or restore snapshots.
+- A route without a declared role is refused (`403`) for every non-owner key, and `test/permissions.test.js` fails until a role is declared.
+
 ### Request signatures
 
 `POST /plans`, `POST /trigger-pull` and `POST /submit-pull` accept a signature over the request so a tampered or replayed request is rejected before it reaches any business logic. Sign with HMAC-SHA256, keyed with the API key you send as the Bearer token:

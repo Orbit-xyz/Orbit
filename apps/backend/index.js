@@ -8,6 +8,7 @@ const { z } = require('zod');
 const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } = require('@stellar/stellar-sdk');
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
 const { API_KEY_ENVIRONMENTS, issueApiKey, requireApiKey } = require('./apiKeys');
+const { authorizeMerchantRoute } = require('./permissions');
 const {
     createFailureLimiter,
     createRateLimiter,
@@ -256,7 +257,7 @@ const getExchangeRateWorker = () => {
 };
 
 // Merchant routes: authenticate the API key, then apply its rate limit
-const authenticateMerchant = [requireApiKey(getSupabase), reputation.markAuthenticated, apiKeyRateLimit];
+const authenticateMerchant = [requireApiKey(getSupabase), reputation.markAuthenticated, apiKeyRateLimit, authorizeMerchantRoute];
 registerWalletAuth(app, getSupabase, authenticateMerchant);
 // Request signatures on state-changing merchant routes (#364). Signed requests are
 // always verified; REQUIRE_REQUEST_SIGNATURES=true also rejects unsigned ones.
