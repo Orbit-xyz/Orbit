@@ -1811,7 +1811,27 @@ registerIndexerRoutes(app);
 registerStripeBillingRoutes(app, getSupabase, authenticateMerchant);
 registerExternalReconciliationRoutes(app, getSupabase);
 const credentialService = registerCredentialRoutes(app, getSupabase, authenticateMerchant);
+// Session creation needs no login and each one costs a database read, so it is
+// throttled per client IP and per plan (#523)
+const handoverIpRateLimit = createRateLimiter({
+    name: 'handover-ip',
+    store: rateLimitStore,
+    windowMs: Number(process.env.HANDOVER_IP_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.HANDOVER_IP_RATE_LIMIT_MAX) || 10,
+    keyGenerator: (req) => getClientIp(req) || 'unknown',
+    message: "Too many handover sessions, please retry later",
+});
+const handoverPlanRateLimit = createRateLimiter({
+    name: 'handover-plan',
+    store: rateLimitStore,
+    windowMs: Number(process.env.HANDOVER_PLAN_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.HANDOVER_PLAN_RATE_LIMIT_MAX) || 60,
+    keyGenerator: (req) => (typeof req.body?.plan_id === 'string' ? req.body.plan_id.slice(0, 100) : undefined),
+    message: "Too many handover sessions for this plan, please retry later",
+});
 registerHandoverRoutes(app, getSupabase, {
+    getClientIp,
+    createLimiters: [handoverIpRateLimit, handoverPlanRateLimit],
     rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
     contractId: process.env.ORBIT_CONTRACT_ID,
     tokenContractId: process.env.USDC_CONTRACT_ID || process.env.TOKEN_CONTRACT_ID,
