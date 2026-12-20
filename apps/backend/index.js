@@ -1821,8 +1821,8 @@ app.locals.graphqlServer = registerGraphql(app, getSupabase, authenticateMerchan
 registerMultisigRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
 registerPayrollBatchRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
 
-const { validateBrandPatch, BRAND_FIELDS } = require('./brand-profile'); // #350
-const BRAND_SELECT = BRAND_FIELDS.join(', ');
+const { validateBrandPatch, BRAND_FIELDS, RETENTION_OFFER_FIELDS } = require('./brand-profile'); // #350
+const BRAND_SELECT = [...BRAND_FIELDS, ...RETENTION_OFFER_FIELDS].join(', ');
 
 // Merchant profile & custom contract persistence (#143)
 app.get('/merchant/profile', authenticateMerchant, async (req, res) => {
@@ -2277,6 +2277,156 @@ app.get('/churn-surveys', authenticateMerchant, async (req, res) => {
             .order('created_at', { ascending: false });
         if (error) throw error;
         res.status(200).json({ responses: data || [] });
+    } catch (err) {
+        sendServerError(res, err);
+    }
+});
+
+// ==========================================
+// ROUTE: POST /subscriptions/:id/apply-retention-coupon (#510)
+// ==========================================
+// Called by a subscriber (via their authenticated session) when they accept a
+// retention offer during the vault cancellation flow. The route:
+//   1. Loads the subscription and its plan.
+//   2. Reads the merchant's retention_offer_percent / retention_offer_cycles config.
+//      If the merchant has not configured an offer, it returns 404 so the UI
+//      skips the offer step entirely.
+//   3. Creates a one-use coupon scoped to that merchant.
+//   4. Applies it to the subscription (sets coupon_id, promotion_discounted_amount,
+//      promotion_expires_at) so the next recurring pull charges the discounted price.
+//   5. Records the churn survey row with retention_accepted:true.
+//
+// This endpoint is intentionally public (no merchant API key) because it is
+// initiated by a subscriber. The subscription_id is a UUID secret; the
+// customer_wallet_address in the body must match the subscription row.
+const applyRetentionCouponBodySchema = z.object({
+    subscription_id: z.string().uuid(),
+    customer_wallet_address: z.string().min(1),
+    churn_reason: z.string().min(1).max(255).optional(),
+    churn_comment: z.string().max(2000).nullable().optional(),
+}).strict();
+
+app.post('/subscriptions/:id/apply-retention-coupon', async (req, res) => {
+    const idParsed = z.string().uuid().safeParse(req.params.id);
+    if (!idParsed.success) return res.status(400).json({ error: 'Invalid subscription id' });
+    const subscriptionId = idParsed.data;
+
+    const bodyParsed = applyRetentionCouponBodySchema.safeParse({ subscription_id: subscriptionId, ...req.body });
+    if (!bodyParsed.success) {
+        return res.status(400).json({ error: formatZodError(bodyParsed.error) });
+    }
+    const { customer_wallet_address, churn_reason, churn_comment } = bodyParsed.data;
+
+    try {
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        if (!dbManager.isPrimaryHealthy()) {
+            return res.status(503).json({ error: 'Primary database is currently unavailable' });
+        }
+
+        // Load the subscription and its plan + merchant config.
+        const { data: sub, error: subError } = await supabase
+            .from('subscriptions')
+            .select(`
+                id, plan_id, customer_wallet_address, status, coupon_id,
+                plans!inner (
+                    id, merchant_id, usdc_amount, currency, price_amount,
+                    merchants!inner ( id, retention_offer_percent, retention_offer_cycles )
+                )
+            `)
+            .eq('id', subscriptionId)
+            .maybeSingle();
+
+        if (subError) throw subError;
+        if (!sub) return res.status(404).json({ error: 'Subscription not found' });
+        if (sub.customer_wallet_address !== customer_wallet_address) {
+            return res.status(403).json({ error: 'Wallet address does not match subscription' });
+        }
+        if (sub.status === 'cancelled' || sub.status === 'cancelling') {
+            return res.status(409).json({ error: 'Subscription is already cancelled' });
+        }
+        if (sub.coupon_id) {
+            return res.status(409).json({ error: 'A promotion is already applied to this subscription' });
+        }
+
+        const merchant = sub.plans.merchants;
+        const offerPercent = merchant.retention_offer_percent;
+        const offerCycles = merchant.retention_offer_cycles;
+
+        if (!offerPercent || !offerCycles) {
+            return res.status(404).json({ error: 'This merchant has not enabled a retention offer' });
+        }
+
+        // Create a single-use coupon for this retention discount.
+        const couponCode = `RETAIN-${subscriptionId.replace(/-/g, '').slice(0, 12).toUpperCase()}`;
+        const expiresAt = new Date(Date.now() + offerCycles * 32 * 24 * 60 * 60 * 1000).toISOString();
+
+        const { data: coupon, error: couponError } = await supabase
+            .from('coupons')
+            .insert([{
+                merchant_id: merchant.id,
+                code: couponCode,
+                discount_type: 'percent',
+                discount_value: offerPercent,
+                duration_months: offerCycles,
+                max_redemptions: 1,
+                expires_at: expiresAt,
+            }])
+            .select()
+            .single();
+        if (couponError) throw couponError;
+
+        // Calculate the discounted amount using the existing helper.
+        const { calculateDiscount } = require('./coupons');
+        let discountedAmount, discountedCurrency;
+        try {
+            const result = calculateDiscount(sub.plans, coupon);
+            discountedAmount = result.discounted_amount;
+            discountedCurrency = result.currency;
+        } catch (calcErr) {
+            // If the coupon math fails, deactivate the coupon we just created and return an error.
+            await supabase.from('coupons').update({ active: false }).eq('id', coupon.id);
+            return res.status(422).json({ error: 'Could not apply retention discount to this plan' });
+        }
+
+        // Apply the coupon to the subscription. promotion_onchain_verified is false
+        // until the subscriber re-authorizes their vault with the new terms. The
+        // recurring-pulls worker checks this flag before billing.
+        const { error: updateError } = await supabase
+            .from('subscriptions')
+            .update({
+                coupon_id: coupon.id,
+                promotion_discounted_amount: discountedAmount,
+                promotion_currency: discountedCurrency,
+                promotion_expires_at: expiresAt,
+                promotion_onchain_verified: false,
+            })
+            .eq('id', subscriptionId);
+        if (updateError) throw updateError;
+
+        // Record the churn survey row.
+        await supabase.from('churn_survey_responses').insert([{
+            merchant_id: merchant.id,
+            subscriber_wallet: customer_wallet_address,
+            plan_id: sub.plan_id,
+            reason: churn_reason || 'retention_offer_accepted',
+            comment: churn_comment ?? null,
+            retention_accepted: true,
+        }]);
+
+        return res.status(200).json({
+            applied: true,
+            coupon_id: coupon.id,
+            discount_percent: offerPercent,
+            cycles: offerCycles,
+            discounted_amount: discountedAmount,
+            currency: discountedCurrency,
+            expires_at: expiresAt,
+            // The subscriber must re-authorize their vault with the new price before
+            // the next pull can proceed. promotion_onchain_verified will be set to
+            // true by the checkout/vault-update flow once confirmed on-chain.
+            requires_vault_reauthorization: true,
+        });
     } catch (err) {
         sendServerError(res, err);
     }
