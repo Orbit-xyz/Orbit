@@ -34,6 +34,7 @@ const {
     verifyWebhookEndpoint,
 } = require('./webhooks');
 const { createDeliveryAlertObserver, createEndpointAlertNotifier, registerWebhookAlertRoutes } = require('./webhook-alerts');
+const { validateWebhookURL } = require('./webhook-security');
 const {
     DUNNING_INTERVAL_DAYS,
     MAX_DUNNING_RETRIES,
@@ -1292,6 +1293,16 @@ const loadOwnedWebhook = async (supabase, webhookId, merchantId) => {
     return data || null;
 };
 
+// Webhook URLs are checked when saved and again on every delivery (#485).
+const webhookURLError = async (url) => {
+    try {
+        await validateWebhookURL(url, process.env.NODE_ENV === 'production');
+        return null;
+    } catch (err) {
+        return `Webhook URL is not allowed: ${err.message}`;
+    }
+};
+
 app.get('/webhooks', authenticateMerchant, async (req, res) => {
     if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
@@ -1318,6 +1329,8 @@ app.post('/webhooks', authenticateMerchant, async (req, res) => {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
     }
     if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
+    const urlError = await webhookURLError(parseResult.data.url);
+    if (urlError) return res.status(400).json({ error: urlError });
 
     try {
         const { url, events, signing_secret } = parseResult.data;
@@ -1363,6 +1376,10 @@ app.put('/webhooks/:id', authenticateMerchant, async (req, res) => {
     const parseResult = updateWebhookSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
+    }
+    if (parseResult.data.url !== undefined) {
+        const urlError = await webhookURLError(parseResult.data.url);
+        if (urlError) return res.status(400).json({ error: urlError });
     }
 
     try {
