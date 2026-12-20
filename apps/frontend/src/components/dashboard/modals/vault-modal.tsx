@@ -5,7 +5,6 @@ import { useDialogFocus } from "./use-dialog-focus";
 import { useState, useEffect } from "react";
 import {
   X,
-  Wallet,
   CheckCircle2,
   Shield,
   PauseCircle,
@@ -14,11 +13,10 @@ import {
   Gift,
   ArrowRight,
   RotateCw,
-  Check,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { MerchantUser } from "@/lib/auth-context";
-import { submitChurnSurvey } from "@/lib/api";
+import { submitChurnSurvey, fetchMerchantProfile, applyRetentionCoupon } from "@/lib/api";
 import { isDemoModeSession } from "@/lib/demo-mode";
 
 interface VaultModalProps {
@@ -33,6 +31,12 @@ export type CancellationReason =
   | "Missing features"
   | "Temporary project paused"
   | "Switched providers";
+
+/** Config fetched from the merchant's profile. null = no offer configured. */
+interface RetentionOfferConfig {
+  percent: number;
+  cycles: number;
+}
 
 export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalProps) {
   const t = useTranslations("VaultModal");
@@ -56,9 +60,32 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
   const [cancelStep, setCancelStep] = useState<"none" | "survey" | "retention_offer" | "confirm_contract">("none");
   const [selectedReason, setSelectedReason] = useState<CancellationReason>("Too expensive");
   const [feedbackNotes, setFeedbackNotes] = useState("");
-  const [discountAccepted, setDiscountAccepted] = useState(false);
+  const [discountApplied, setDiscountApplied] = useState(false);
+  const [discountError, setDiscountError] = useState<string | null>(null);
+  const [applyingDiscount, setApplyingDiscount] = useState(false);
   const [cancellingOnChain, setCancellingOnChain] = useState(false);
   const [cancelTxHash, setCancelTxHash] = useState<string | null>(null);
+
+  // Merchant retention offer config — fetched once when the modal opens.
+  // null means the merchant has not configured an offer; undefined = not yet loaded.
+  const [retentionOffer, setRetentionOffer] = useState<RetentionOfferConfig | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const demoMode = isDemoModeSession(user?.id);
+    if (demoMode) {
+      // Demo mode: no offer — demo users should not see a promise that cannot be kept.
+      setRetentionOffer(null);
+      return;
+    }
+    fetchMerchantProfile()
+      .then((data) => {
+        const p = data.merchant.retention_offer_percent;
+        const c = data.merchant.retention_offer_cycles;
+        setRetentionOffer(p && c ? { percent: p, cycles: c } : null);
+      })
+      .catch(() => setRetentionOffer(null));
+  }, [isOpen, user?.id]);
 
   const dialogRef = useDialogFocus(isOpen, onClose);
 
@@ -108,36 +135,44 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
     setTimeout(() => setPauseSuccessMsg(null), 4000);
   };
 
-  // Accept Retention Discount (50% off next 2 months)
-  const handleAcceptDiscount = () => {
-    setDiscountAccepted(true);
-    const demoMode = isDemoModeSession(user?.id);
-    if (!demoMode && user?.id) {
-      void submitChurnSurvey({
-        merchant_id: user.id,
-        subscriber_wallet: user.walletAddress || user.linkedVaults?.stellar || "unknown",
-        reason: selectedReason,
-        comment: feedbackNotes || null,
-        retention_accepted: true,
-      }).catch(() => {});
-    } else if (typeof window !== "undefined") {
-      try {
-        const stored = JSON.parse(localStorage.getItem("orbit_churn_survey_responses") || "[]");
-        stored.push({
-          reason: selectedReason,
-          notes: feedbackNotes,
-          retention_accepted: true,
-          timestamp: new Date().toISOString(),
-        });
-        localStorage.setItem("orbit_churn_survey_responses", JSON.stringify(stored));
-        localStorage.setItem(`orbit_discount_applied_${user.id || "default"}`, "50%");
-      } catch {}
+  // After completing the survey step, go to retention offer if one is configured,
+  // otherwise go straight to contract confirmation.
+  const handleSurveyContinue = () => {
+    setCancelStep(retentionOffer ? "retention_offer" : "confirm_contract");
+  };
+
+  // Accept Retention Discount — calls the backend to actually apply the coupon.
+  const handleAcceptDiscount = async () => {
+    if (!retentionOffer) return;
+    setApplyingDiscount(true);
+    setDiscountError(null);
+    try {
+      const walletAddress = user.walletAddress || user.linkedVaults?.stellar || "";
+      // We need a subscription_id. The vault modal is opened in the subscriber's
+      // context; user.subscriptionId is set by the portal/vault page.
+      const subscriptionId: string | undefined = (user as unknown as Record<string, unknown>).subscriptionId as string | undefined;
+      if (!subscriptionId) {
+        throw new Error("No active subscription found for this vault.");
+      }
+      await applyRetentionCoupon({
+        subscriptionId,
+        customerWalletAddress: walletAddress,
+        churnReason: selectedReason,
+        churnComment: feedbackNotes || null,
+      });
+      setDiscountApplied(true);
+      setTimeout(() => {
+        setCancelStep("none");
+        setDiscountApplied(false);
+        onClose();
+      }, 2000);
+    } catch (err) {
+      setDiscountError(
+        err instanceof Error ? err.message : "Could not apply the discount. You can still cancel your vault below."
+      );
+    } finally {
+      setApplyingDiscount(false);
     }
-    setTimeout(() => {
-      setCancelStep("none");
-      setDiscountAccepted(false);
-      onClose();
-    }, 1500);
   };
 
   // Confirm Final On-Chain Cancellation calling contract cancel_vault
@@ -277,7 +312,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
               </button>
               <button
                 type="button"
-                onClick={() => setCancelStep("retention_offer")}
+                onClick={handleSurveyContinue}
                 className="button button-primary text-xs h-9 px-4 inline-flex items-center gap-1.5"
               >
                 <span>Continue</span>
@@ -288,7 +323,8 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
         )}
 
         {/* Cancellation Flow Step: Merchant Retention Discount Offer */}
-        {cancelStep === "retention_offer" && (
+        {/* Only shown when the merchant has configured an offer (retentionOffer !== null). */}
+        {cancelStep === "retention_offer" && retentionOffer && (
           <div className="mt-5 space-y-4">
             <div className="p-4 rounded-xl bg-purple-50 border border-purple-200 text-purple-950">
               <div className="flex items-center gap-2 font-bold text-sm text-purple-900">
@@ -297,24 +333,48 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
               </div>
               <p className="text-xs text-purple-800 mt-1.5 leading-relaxed">
                 Before you completely cancel your contract allowance, we would love to keep you onboard.
-                Accept <strong>50% off your next 2 billing cycles</strong> applied automatically to your next Soroban pull invoice.
+                Accept{" "}
+                <strong>
+                  {retentionOffer.percent}% off your next {retentionOffer.cycles} billing{" "}
+                  {retentionOffer.cycles === 1 ? "cycle" : "cycles"}
+                </strong>{" "}
+                applied to your subscription.
               </p>
             </div>
 
-            {discountAccepted ? (
+            {discountApplied ? (
               <div className="p-3.5 rounded-lg bg-emerald-50 text-emerald-900 text-xs flex items-center gap-2 font-medium">
                 <CheckCircle2 size={16} className="text-emerald-600" />
-                <span>Retention discount applied! Your next pull invoice is updated to 50% off.</span>
+                <span>
+                  Retention discount applied — {retentionOffer.percent}% off your next{" "}
+                  {retentionOffer.cycles} {retentionOffer.cycles === 1 ? "cycle" : "cycles"}.
+                  You will need to re-authorize your vault at the new price before the next pull.
+                </span>
               </div>
             ) : (
               <div className="space-y-2 pt-2">
+                {discountError && (
+                  <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-900 text-xs">
+                    {discountError}
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={handleAcceptDiscount}
-                  className="w-full py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs transition-colors flex items-center justify-center gap-2"
+                  disabled={applyingDiscount}
+                  className="w-full py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
                 >
-                  <Gift size={14} />
-                  <span>Claim 50% Off &amp; Keep Vault Active</span>
+                  {applyingDiscount ? (
+                    <>
+                      <RotateCw size={14} className="animate-spin" />
+                      <span>Applying discount…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Gift size={14} />
+                      <span>Claim {retentionOffer.percent}% Off &amp; Keep Vault Active</span>
+                    </>
+                  )}
                 </button>
                 <button
                   type="button"

@@ -206,6 +206,13 @@ export function BrandSettingsView() {
   const [saveMessage, setSaveMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
 
+  // Retention offer config — stored on the merchant row alongside brand fields.
+  const [retentionPercent, setRetentionPercent] = useState<string>("");
+  const [retentionCycles, setRetentionCycles] = useState<string>("");
+  const [retentionSaved, setRetentionSaved] = useState<{ percent: string; cycles: string }>({ percent: "", cycles: "" });
+  const [retentionSaving, setRetentionSaving] = useState(false);
+  const [retentionMessage, setRetentionMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     fetchMerchantProfile()
@@ -214,6 +221,11 @@ export function BrandSettingsView() {
         const loaded = brandProfileFromMerchant(merchant);
         setProfile(loaded);
         setSaved(loaded);
+        const p = merchant.retention_offer_percent != null ? String(merchant.retention_offer_percent) : "";
+        const c = merchant.retention_offer_cycles != null ? String(merchant.retention_offer_cycles) : "";
+        setRetentionPercent(p);
+        setRetentionCycles(c);
+        setRetentionSaved({ percent: p, cycles: c });
       })
       .catch((error: unknown) => {
         if (!cancelled) setLoadError(error instanceof Error ? error.message : "Could not load brand profile.");
@@ -257,6 +269,50 @@ export function BrandSettingsView() {
       setSaveMessage({ kind: "error", text: message });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const retentionPercentNum = retentionPercent.trim() === "" ? null : Number(retentionPercent);
+  const retentionCyclesNum = retentionCycles.trim() === "" ? null : Number(retentionCycles);
+  const retentionPercentError =
+    retentionPercent.trim() !== "" && (!Number.isInteger(retentionPercentNum) || (retentionPercentNum as number) < 1 || (retentionPercentNum as number) > 99)
+      ? "Must be a whole number between 1 and 99"
+      : undefined;
+  const retentionCyclesError =
+    retentionCycles.trim() !== "" && (!Number.isInteger(retentionCyclesNum) || (retentionCyclesNum as number) < 1 || (retentionCyclesNum as number) > 12)
+      ? "Must be a whole number between 1 and 12"
+      : undefined;
+  const retentionIsValid = !retentionPercentError && !retentionCyclesError;
+  const retentionIsDirty =
+    retentionPercent !== retentionSaved.percent || retentionCycles !== retentionSaved.cycles;
+  // Both fields must be set together, or both cleared together.
+  const retentionBothSet = retentionPercent.trim() !== "" && retentionCycles.trim() !== "";
+  const retentionBothEmpty = retentionPercent.trim() === "" && retentionCycles.trim() === "";
+  const retentionConfigError =
+    !retentionBothSet && !retentionBothEmpty
+      ? "Set both a discount percentage and a number of cycles, or clear both to disable the offer."
+      : undefined;
+
+  const handleSaveRetention = async () => {
+    if (!retentionIsValid || retentionConfigError || retentionSaving) return;
+    setRetentionSaving(true);
+    setRetentionMessage(null);
+    try {
+      await updateMerchantBrandProfile({
+        retention_offer_percent: retentionBothEmpty ? null : retentionPercentNum,
+        retention_offer_cycles: retentionBothEmpty ? null : retentionCyclesNum,
+      });
+      setRetentionSaved({ percent: retentionPercent, cycles: retentionCycles });
+      setRetentionMessage({
+        kind: "ok",
+        text: retentionBothEmpty
+          ? "Retention offer disabled. The vault cancellation flow will no longer show a discount."
+          : `Retention offer saved: ${retentionPercentNum}% off for ${retentionCyclesNum} cycle${retentionCyclesNum === 1 ? "" : "s"}.`,
+      });
+    } catch (error) {
+      setRetentionMessage({ kind: "error", text: error instanceof Error ? error.message : "Could not save retention offer." });
+    } finally {
+      setRetentionSaving(false);
     }
   };
 
@@ -378,6 +434,81 @@ export function BrandSettingsView() {
           <BrandPreview profile={profile} logoStatus={logoStatus} bannerStatus={bannerStatus} />
         </div>
       </div>
+
+      {/* Retention offer configuration — stored on the merchant row (#510) */}
+      <section className="space-y-4 rounded-xl border border-neutral-200 p-6" aria-labelledby="retention-offer-heading">
+        <div>
+          <h3 id="retention-offer-heading" className="text-sm font-semibold text-neutral-900">
+            Cancellation retention offer
+          </h3>
+          <p className="mt-1 text-xs text-neutral-500">
+            When a subscriber starts to cancel their vault, they will be shown this offer before the final cancellation step.
+            Leave both fields empty to disable the offer entirely. The discount is applied as a coupon on the subscription
+            and the subscriber must re-authorize their vault at the reduced price before the next pull.
+          </p>
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field
+            label="Discount percentage"
+            hint="e.g. 20 for 20% off. Leave blank to disable."
+            error={retentionPercentError}
+          >
+            <input
+              className={fieldClass}
+              type="number"
+              min={1}
+              max={99}
+              step={1}
+              placeholder="e.g. 20"
+              value={retentionPercent}
+              onChange={(e) => { setRetentionPercent(e.target.value); setRetentionMessage(null); }}
+            />
+          </Field>
+          <Field
+            label="Number of billing cycles"
+            hint="How many cycles the discount applies. e.g. 2"
+            error={retentionCyclesError}
+          >
+            <input
+              className={fieldClass}
+              type="number"
+              min={1}
+              max={12}
+              step={1}
+              placeholder="e.g. 2"
+              value={retentionCycles}
+              onChange={(e) => { setRetentionCycles(e.target.value); setRetentionMessage(null); }}
+            />
+          </Field>
+        </div>
+        {retentionConfigError && (
+          <p role="alert" className="text-xs text-red-600">{retentionConfigError}</p>
+        )}
+        {retentionSaved.percent && retentionSaved.cycles && (
+          <p className="text-xs text-neutral-600">
+            Currently active:{" "}
+            <strong>
+              {retentionSaved.percent}% off for {retentionSaved.cycles} cycle{retentionSaved.cycles === "1" ? "" : "s"}
+            </strong>
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={handleSaveRetention}
+            disabled={!retentionIsDirty || !retentionIsValid || !!retentionConfigError || retentionSaving || loading}
+            className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {retentionSaving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Save className="h-4 w-4" aria-hidden />}
+            {retentionBothEmpty ? "Disable offer" : "Save offer"}
+          </button>
+          {retentionMessage && (
+            <p role="status" className={`text-sm ${retentionMessage.kind === "ok" ? "text-emerald-700" : "text-red-600"}`}>
+              {retentionMessage.text}
+            </p>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

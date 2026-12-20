@@ -499,6 +499,10 @@ export async function fetchMerchantProfile(): Promise<{
     logo_url?: string | null;
     banner_url?: string | null;
     accent_color?: string | null;
+    /** Percentage discount offered to cancelling subscribers, e.g. 50. Null means no offer configured. */
+    retention_offer_percent?: number | null;
+    /** Number of billing cycles the discount applies. Null means no offer configured. */
+    retention_offer_cycles?: number | null;
   };
 }> {
   const url = new URL("/merchant/profile", ORBIT_API_URL);
@@ -523,6 +527,42 @@ export async function updateMerchantBrandProfile(patch: Record<string, unknown>)
     body: JSON.stringify(patch),
   });
   return handleResponse(res, "Failed to save brand profile");
+}
+
+/**
+ * Applies a retention discount to a subscription on behalf of a subscriber
+ * who accepted the merchant's configured offer during the cancellation flow (#510).
+ * Returns the applied discount details on success.
+ */
+export async function applyRetentionCoupon(params: {
+  subscriptionId: string;
+  customerWalletAddress: string;
+  churnReason?: string;
+  churnComment?: string | null;
+}): Promise<{
+  applied: boolean;
+  coupon_id: string;
+  discount_percent: number;
+  cycles: number;
+  discounted_amount: number;
+  currency: string;
+  expires_at: string;
+  requires_vault_reauthorization: boolean;
+}> {
+  const url = new URL(
+    `/subscriptions/${params.subscriptionId}/apply-retention-coupon`,
+    ORBIT_API_URL
+  );
+  const res = await fetch(url.toString(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      customer_wallet_address: params.customerWalletAddress,
+      churn_reason: params.churnReason,
+      churn_comment: params.churnComment ?? null,
+    }),
+  });
+  return handleResponse(res, "Failed to apply retention discount");
 }
 
 
