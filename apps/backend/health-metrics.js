@@ -26,6 +26,22 @@ const webhookDeliveryTotal = new client.Counter({
     registers: [businessRegistry],
 });
 
+// Exchange rate freshness seen when pricing fiat amounts; alert on the stale counter
+const exchangeRateAge = new client.Gauge({
+    name: 'orbit_exchange_rate_age_seconds',
+    help: 'Age of the cached exchange rate at its last billing lookup',
+    labelNames: ['currency'],
+    registers: [businessRegistry],
+});
+const exchangeRateStaleTotal = new client.Counter({
+    name: 'orbit_exchange_rate_stale_total',
+    help: 'Billing lookups that found the cached exchange rate older than the limit',
+    labelNames: ['currency'],
+    registers: [businessRegistry],
+});
+const recordRateAge = (currency, ageSeconds) => exchangeRateAge.set({ currency }, ageSeconds);
+const recordStaleRate = (currency) => exchangeRateStaleTotal.inc({ currency });
+
 // Returns the pg pools to report on; index.js points this at the database manager
 let dbPoolSource = () => [];
 const setDbPoolSource = (source) => { dbPoolSource = typeof source === 'function' ? source : () => []; };
@@ -137,6 +153,8 @@ module.exports = {
     businessRegistry,
     metricsAuth,
     recordPullOutcome,
+    recordRateAge,
+    recordStaleRate,
     recordWebhookDelivery,
     recordWebhookSslStatus,
     webhookSslValidGauge,
