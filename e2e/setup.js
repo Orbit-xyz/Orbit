@@ -123,6 +123,26 @@ async function createDatabase() {
     if (result.error || result.status !== 0) throw new Error(`Database creation failed: ${result.stderr || result.error}`);
 }
 
+// The checked-in schema starts with the original database objects, followed by
+// copies of the numbered migrations. Apply only that base section before the
+// actual migration files; applying the complete snapshot and then migrations
+// can create duplicate objects. This database belongs to this run only.
+async function applyBaseline() {
+    const schemaFile = path.join(__dirname, '..', 'apps', 'backend', 'schema.sql');
+    const schema = fs.readFileSync(schemaFile, 'utf8');
+    const marker = '\n-- 101-ledger-checkpoints.sql';
+    const boundary = schema.indexOf(marker);
+    if (boundary < 0 || schema.indexOf(marker, boundary + marker.length) !== -1) {
+        throw new Error('Cannot identify the base schema in apps/backend/schema.sql');
+    }
+    const roles = 'CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE service_role NOLOGIN BYPASSRLS;';
+    const args = ['-h', DB_HOST, '-p', String(dbPort), '-U', DB_USER, '-d', DB_NAME, '-v', 'ON_ERROR_STOP=1', '--single-transaction'];
+    for (const [label, sql] of [['local roles', roles], ['base schema', schema.slice(0, boundary)]]) {
+        const result = spawnSync('psql', args, { input: sql, env: { ...process.env, PGPASSWORD: DB_PASSWORD }, encoding: 'utf8' });
+        if (result.error || result.status !== 0) throw new Error(`Applying ${label} failed: ${result.stderr || result.error}`);
+    }
+}
+
 async function runMigrations() {
     console.log('Running database migrations...');
 
@@ -169,6 +189,7 @@ async function setup() {
         await ensureDirectories();
         await startPostgres();
         await createDatabase();
+        await applyBaseline();
         await runMigrations();
         await startStellarQuickstart();
         let rpcReady = false;
