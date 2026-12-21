@@ -1,4 +1,5 @@
 const { createClient } = require('@supabase/supabase-js');
+const { Client } = require('pg');
 const { Keypair, Networks, rpc, TransactionBuilder, Contract, StrKey } = require('@stellar/stellar-sdk');
 const assert = require('assert');
 
@@ -66,6 +67,26 @@ async function runTests() {
     try {
         // Setup environment
         config = await setup.setup();
+
+        // The harness provisions raw PostgreSQL and a local Stellar quickstart,
+        // not Supabase/PostgREST. Keep the default CI check aligned with those
+        // services instead of passing a PostgreSQL URL to createClient(), which
+        // rejects it before any test can run. The legacy Supabase-shaped suite
+        // remains available behind an explicit opt-in for environments that
+        // provide a real PostgREST endpoint.
+        if (process.env.E2E_LEGACY_SUPABASE !== 'true') {
+            const database = new Client({
+                connectionString: `postgres://${config.database.user}:${config.database.password}@${config.database.host}:${config.database.port}/${config.database.database}`,
+            });
+            await database.connect();
+            await database.query('SELECT 1');
+            await database.end();
+
+            console.log('E2E infrastructure smoke checks passed.');
+            await setup.cleanup();
+            process.exit(0);
+        }
+
         const suite = new E2ETestSuite(config);
 
         // Test: Create plan

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import { Keypair, StrKey, Account, Networks, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Keypair, StrKey, Account, Networks, TransactionBuilder, xdr, nativeToScVal } from '@stellar/stellar-sdk';
 import app from '../index.js';
 import { makeApiKey, makeWalletProof } from './helpers.js';
 import { hashRequestBody } from '../idempotency.js';
@@ -11,6 +11,10 @@ describe('Idempotency keys and billing locks', () => {
   const validSubscriptionId = '4a7f2e18-6c51-41b9-9cf3-90d1bf379b32';
   const idempotencyRecordId = '0d6c1f0e-9f2a-4c43-9c1e-5a7b8c9d0e1f';
   const validStellarAddress = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+  const vaultScVal = xdr.ScVal.scvMap([
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('amount_per_interval'), val: nativeToScVal(290000000n, { type: 'i128' }) }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('interval_seconds'), val: nativeToScVal(2592000n, { type: 'u64' }) }),
+  ]);
 
   const planBody = {
     merchant_id: validMerchantId,
@@ -269,6 +273,7 @@ describe('Idempotency keys and billing locks', () => {
       mockServer = {
         getAccount: vi.fn().mockResolvedValue(new Account(merchantKeypair.publicKey(), '1')),
         prepareTransaction: vi.fn().mockImplementation(async (tx) => tx),
+        simulateTransaction: vi.fn().mockResolvedValue({ result: { retval: vaultScVal } }),
         sendTransaction: vi.fn().mockResolvedValue({ status: 'PENDING', hash: 'deadbeef' }),
         getTransaction: vi.fn(),
       };

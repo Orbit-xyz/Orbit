@@ -21,15 +21,26 @@ async function checkReplicationLag(options = {}) {
     } = options;
 
     if (typeof queryFn === 'function') {
-        const lagSeconds = await queryFn();
-        const isCritical = lagSeconds > thresholdSeconds;
-        return {
-            status: isCritical ? 'critical' : 'healthy',
-            lag_seconds: Number(lagSeconds.toFixed(2)),
-            threshold_seconds: thresholdSeconds,
-            critical: isCritical,
-            error: isCritical ? `Replication lag of ${lagSeconds}s exceeds ${thresholdSeconds}s threshold` : null,
-        };
+        try {
+            const lagSeconds = await queryFn();
+            const isCritical = lagSeconds > thresholdSeconds;
+            return {
+                status: isCritical ? 'critical' : 'healthy',
+                lag_seconds: Number(lagSeconds.toFixed(2)),
+                threshold_seconds: thresholdSeconds,
+                critical: isCritical,
+                error: isCritical ? `Replication lag of ${lagSeconds}s exceeds ${thresholdSeconds}s threshold` : null,
+            };
+        } catch {
+            return {
+                status: 'degraded',
+                lag_seconds: 0,
+                threshold_seconds: thresholdSeconds,
+                critical: false,
+                fallback: true,
+                error: 'Replication check unavailable',
+            };
+        }
     }
 
     const client = replicaPool || pool;

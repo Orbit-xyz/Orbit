@@ -54,8 +54,8 @@ describe('privacy', () => {
   const origSign = process.env.PRIVACY_COMPLIANCE_SIGNING_SECRET;
 
   beforeEach(() => {
-    process.env.PRIVACY_MASTER_KEY = 'test-master-kek-secret-key-only';
-    process.env.PRIVACY_COMPLIANCE_SIGNING_SECRET = 'test-compliance-signing-secret';
+    process.env.PRIVACY_MASTER_KEY = 'test-master-kek-secret-key-only-32-bytes';
+    process.env.PRIVACY_COMPLIANCE_SIGNING_SECRET = 'test-compliance-signing-secret-32-bytes';
   });
 
   afterEach(() => {

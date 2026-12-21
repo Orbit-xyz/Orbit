@@ -159,6 +159,7 @@ export interface ApiKeyRecord {
   id: string;
   name: string;
   keyPrefix: string;
+  /** Set only for the one response immediately after key creation. */
   fullKeyPreview: string;
   environment: "test" | "live";
   lastUsed: string;
@@ -211,7 +212,7 @@ export interface MultisigProposal {
  * Custom domain & SSL mapping (#145)
  * ------------------------------------------------------------------ */
 
-export type DomainSslState = "active" | "pending_dns" | "issuing" | "error";
+export type DomainSslState = "active" | "verified" | "pending_dns" | "issuing" | "error";
 
 export interface VanitySlug {
   id: string;

@@ -9,7 +9,7 @@ import {
   rpc,
   xdr,
 } from "@stellar/stellar-sdk";
-import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
+import { STELLAR_NETWORK_PASSPHRASE } from "./stellar-network.ts";
 import freighterApi from "@stellar/freighter-api";
 const { getAddress, isConnected, requestAccess, signTransaction } = freighterApi;
 

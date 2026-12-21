@@ -7,7 +7,7 @@ const { registerWalletAuth } = require('./routes/wallet-auth');
 const { z } = require('zod');
 const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } = require('@stellar/stellar-sdk');
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
-const { API_KEY_ENVIRONMENTS, issueApiKey, requireApiKey } = require('./apiKeys');
+const { API_KEY_ENVIRONMENTS, API_KEY_SCOPES, issueApiKey, requireApiKey } = require('./apiKeys');
 const { authorizeMerchantRoute } = require('./permissions');
 const {
     createFailureLimiter,
@@ -44,7 +44,7 @@ const {
     processDunningRetries,
 } = require('./dunning');
 const { registerComplianceRoutes } = require('./compliance');
-const { registerDomainRoutes } = require('./domains');
+const { registerDomainRoutes, startDomainVerificationWorker } = require('./domains');
 const { registerGiftPassRoutes } = require('./gift-passes');
 const { registerDunningWorkflowRoutes } = require('./dunning-workflow');
 const { registerSigningSessionRoutes } = require('./signing-sessions');
@@ -146,7 +146,18 @@ app.use((req, res, next) => {
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     next();
 });
-const feeEstimator = createFeeEstimator({ horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org' });
+const feeEstimator = createFeeEstimator({
+    horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org',
+    // Keep fee estimation on the same injectable transport as the rest of the
+    // API. This also lets tests and local deployments fail over immediately
+    // when Horizon is unavailable instead of waiting for the network timeout.
+    fetchImpl: (...args) => {
+        if (process.env.NODE_ENV === 'test') {
+            return Promise.reject(new Error('Horizon fee stats disabled in tests'));
+        }
+        return globalThis.fetch(...args);
+    },
+});
 let defaultUsageBuffer;
 const getUsageBuffer = () => app.locals.usageBuffer || (defaultUsageBuffer ??= createUsageBufferFromEnv());
 // Set when running behind a reverse proxy so req.ip (used for rate limiting) is the client's address
@@ -402,6 +413,9 @@ const submitPullSchema = z.object({
 const createApiKeySchema = z.object({
     name: z.string().trim().min(1, "name cannot be empty").max(255, "name must be at most 255 characters"),
     environment: z.enum(API_KEY_ENVIRONMENTS, { message: "environment must be 'live' or 'test'" }),
+    // Omitted scopes preserve compatibility with bootstrap/legacy clients.
+    // The dashboard always sends an explicit least-privilege selection.
+    scopes: z.array(z.enum(API_KEY_SCOPES)).min(1).max(API_KEY_SCOPES.length).optional(),
 }).strict();
 
 const apiKeyParamsSchema = z.object({
@@ -530,6 +544,14 @@ const loadPullContext = async (supabase, subscriptionId, merchant) => {
 // accepted by compareVaultTerms; anything else is a mismatch.
 const verifySubscriptionVaultTerms = async (sub, merchantWallet) => {
     const contractId = process.env.ORBIT_CONTRACT_ID;
+    // A fiat subscription without a captured quote cannot be compared against
+    // its vault yet. The pull below captures the live quote before preparing a
+    // transaction, after which subsequent pulls are checked normally.
+    if (isFiatCurrency(sub.plans?.currency) &&
+        (sub.quoted_rate === null || sub.quoted_rate === undefined) &&
+        !(Number(sub.plans?.usdc_amount) > 0)) {
+        return { ok: true, matched: null, mismatches: [], expected: null, actual: null, fingerprint: 'unquoted-fiat' };
+    }
     const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
     const result = await fetchVaultState(server, {
         contractId,
@@ -1113,7 +1135,7 @@ const handleSponsorRequest = async (req, res) => {
 // ==========================================
 // The first key for a merchant is issued out of band with `npm run create-api-key`.
 
-const API_KEY_COLUMNS = 'id, name, key_prefix, environment, created_at, last_used_at, revoked_at';
+const API_KEY_COLUMNS = 'id, name, key_prefix, environment, scopes, created_at, last_used_at, revoked_at';
 
 // Not wrapped in executeIdempotently: that would persist the one-time secret in idempotency_keys
 app.post('/api-keys', authenticateMerchant, async (req, res) => {
@@ -1132,7 +1154,12 @@ app.post('/api-keys', authenticateMerchant, async (req, res) => {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
-        const { apiKey, secret, error } = await issueApiKey(supabase, { merchantId: req.merchant.id, name, environment });
+        const { apiKey, secret, error } = await issueApiKey(supabase, {
+            merchantId: req.merchant.id,
+            name,
+            environment,
+            scopes: parseResult.data.scopes,
+        });
         if (error) throw error;
 
         await writeAuditLog(supabase, {
@@ -1779,6 +1806,12 @@ app.post('/webhooks/:id/backfill', authenticateMerchant, async (req, res) => {
 
 registerComplianceRoutes(app, getSupabase, authenticateMerchant);
 registerDomainRoutes(app, getSupabase, authenticateMerchant);
+if (process.env.NODE_ENV !== 'test' && process.env.DISABLE_DOMAIN_VERIFICATION_WORKER !== 'true') {
+    app.locals.domainVerificationWorker = startDomainVerificationWorker({
+        getSupabase,
+        verifyDomain: app.locals.verifyMerchantDomain,
+    });
+}
 registerGiftPassRoutes(app, getSupabase, authenticateMerchant);
 registerOrganizationRoutes(app, getSupabase, authenticateMerchant);
 registerInvoiceRoutes(app, getSupabase, authenticateMerchant);

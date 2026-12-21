@@ -6,7 +6,7 @@ import path from 'path';
 import { PGlite } from '@electric-sql/pglite';
 import { migrateUp, migrateDown } from '../migrate.js';
 
-const MIGRATION = '20261220000000_subscription_resubscribe.sql';
+const MIGRATION = '20261220000001_subscription_resubscribe.sql';
 const WALLET = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
 
 describe('one open subscription per plan and wallet (#499)', () => {

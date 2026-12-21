@@ -110,6 +110,9 @@ const ROUTE_PERMISSIONS = Object.freeze({
     // Domains and branding
     'GET /domains': 'viewer',
     'POST /domains': 'admin',
+    'POST /domains/:id/verify': 'admin',
+    'POST /domains/:id/slugs': 'admin',
+    'DELETE /domains/:id/slugs/:slugId': 'admin',
     'DELETE /domains/:id': 'admin',
     'GET /merchant/profile': 'viewer',
     'PATCH /merchant/profile': 'admin',
@@ -197,6 +200,41 @@ const ROUTE_PERMISSIONS = Object.freeze({
     'DELETE /payroll/contacts/:id': 'admin',
 });
 
+const ROUTE_SCOPES = Object.freeze({
+    'POST /trigger-pull': 'pull:execute',
+    'POST /submit-pull': 'pull:execute',
+    'POST /relay/prepare-pull': 'pull:execute',
+    'POST /relay/submit-pull': 'pull:execute',
+    'GET /relay/budget': 'pull:execute',
+    'POST /plans': 'plans:write',
+    'GET /plans': 'plans:write',
+    'GET /plans/:id/price-schedules': 'plans:write',
+    'POST /plans/:id/price-schedules': 'plans:write',
+    'DELETE /price-schedules/:id': 'plans:write',
+    'POST /price-schedules/process': 'plans:write',
+    'GET /payment-links': 'plans:write',
+    'GET /payment-links/plans': 'plans:write',
+    'POST /payment-links': 'plans:write',
+    'GET /subscribers': 'subscribers:read',
+    'GET /subscriptions/:id/timeline': 'subscribers:read',
+    'GET /subscriptions/:id/diagnostics': 'subscribers:read',
+    'GET /subscriptions/:id/invoices': 'subscribers:read',
+    'GET /subscriptions/:id/refunds': 'subscribers:read',
+    'GET /invoices': 'subscribers:read',
+    'GET /invoices/:id/download': 'subscribers:read',
+    'GET /usage-reconciliation/:subscriptionId': 'subscribers:read',
+    'GET /webhooks': 'webhooks:admin',
+    'POST /webhooks': 'webhooks:admin',
+    'PUT /webhooks/:id': 'webhooks:admin',
+    'DELETE /webhooks/:id': 'webhooks:admin',
+    'GET /webhooks/deliveries': 'webhooks:admin',
+    'POST /webhooks/deliveries/:id/resend': 'webhooks:admin',
+    'POST /webhooks/test': 'webhooks:admin',
+    'POST /webhooks/:id/rotate-secret': 'webhooks:admin',
+    'POST /webhooks/:id/verify': 'webhooks:admin',
+    'POST /webhooks/:id/backfill': 'webhooks:admin',
+});
+
 for (const [route, role] of Object.entries(ROUTE_PERMISSIONS)) {
     if (!ROLES.includes(role)) throw new Error(`Unknown role ${role} for ${route}`);
 }
@@ -217,8 +255,15 @@ const hasRole = (role, minimumRole) => ROLE_RANK[role] !== undefined
  */
 const authorizeMerchantRoute = (req, res, next) => {
     const role = req.apiKey?.role || 'owner';
-    if (role === 'owner') return next();
     const required = ROUTE_PERMISSIONS[routeKey(req)];
+    const scopes = req.apiKey?.scopes;
+    if (Array.isArray(scopes)) {
+        const requiredScope = ROUTE_SCOPES[routeKey(req)];
+        if (!requiredScope || !scopes.includes(requiredScope)) {
+            return res.status(403).json({ error: requiredScope ? `This API key does not include the ${requiredScope} scope` : 'This API key is not scoped for this route', ...(requiredScope ? { required_scope: requiredScope } : {}) });
+        }
+    }
+    if (role === 'owner') return next();
     if (!required) {
         return res.status(403).json({ error: 'This route is limited to owner keys', role });
     }
@@ -229,4 +274,4 @@ const authorizeMerchantRoute = (req, res, next) => {
 };
 authorizeMerchantRoute.__merchantAuth = true;
 
-module.exports = { ROUTE_PERMISSIONS, authorizeMerchantRoute, hasRole, routeKey };
+module.exports = { ROUTE_PERMISSIONS, ROUTE_SCOPES, authorizeMerchantRoute, hasRole, routeKey };

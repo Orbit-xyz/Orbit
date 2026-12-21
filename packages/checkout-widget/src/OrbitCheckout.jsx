@@ -88,7 +88,7 @@ import {
   allbridgeUrl,
   watchForBridgedFunds,
 } from "./bridge";
-import { savePendingTransaction, loadPendingTransaction, clearPendingTransaction, resumePendingTransaction } from "./pendingSession"; // #265, #502
+import { savePendingTransaction, loadPendingTransaction, clearPendingTransaction, resumePendingTransaction, savePendingSubscription } from "./pendingSession"; // #265, #502, #484
 import { createTranslator } from "./i18n"; // #264
 import {
   buildShareText,
@@ -361,6 +361,8 @@ customClasses = {},
   const [isDemo, setIsDemo] = useState(false);
   const [feeEstimate, setFeeEstimate] = useState(null);
   const [pending, setPending] = useState(null);
+  const [recoveryTransaction, setRecoveryTransaction] = useState(null);
+  const recoveryDelivered = useRef(false);
   const [confirmingSeconds, setConfirmingSeconds] = useState(60);
   const [confirming, setConfirming] = useState(false);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
@@ -918,16 +920,26 @@ customClasses = {},
     void resumePendingTransaction({
       transaction,
       createServer: (url) => new rpc.Server(url),
+      clearOnConfirmed: false,
       onProgress: ({ remainingMs }) => active && setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
     }).then(({ status, error: failure }) => {
       if (!active || status === "pending") return; // still unknown: "Check Again" stays available
-      setPending(null);
       if (status === "failed") {
+        setPending(null);
         setError(failure?.message || "Stellar rejected the earlier transaction. You can try again.");
       } else if (transaction.stage === "approval") {
+        clearPendingTransaction();
+        setPending(null);
         setError("USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.");
       } else {
-        setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+        if (transaction.subscription) {
+          setPending({ ...transaction, confirmed: true });
+          setRecoveryTransaction(transaction);
+        } else {
+          clearPendingTransaction();
+          setPending(null);
+          setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+        }
       }
     });
     return () => {
@@ -936,6 +948,61 @@ customClasses = {},
     // Runs once on load; a saved transaction carries its own RPC and network
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const finishRecoveredSubscription = async (transaction) => {
+    const context = transaction?.subscription;
+    if (!context || recoveryDelivered.current) return;
+    if (!address) {
+      setError("Reconnect the wallet used for this checkout to finish the subscription.");
+      return;
+    }
+    if (address !== context.customerWalletAddress) {
+      setError("Connect the same wallet that created the vault before finishing the subscription.");
+      return;
+    }
+    recoveryDelivered.current = true;
+    setProcessing(true);
+    setError("");
+    try {
+      const activeWallet = passkeyAdapter || StellarWalletsKit;
+      const proof = await proveWallet({ apiUrl, wallet: activeWallet, address, planId: context.planId, networkPassphrase });
+      let response = await fetch(`${apiUrl}/subscriptions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Idempotency-Key": context.idempotencyKey },
+        body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: proof }),
+      });
+      if (response.status === 401) {
+        const retryProof = await proveWallet({ apiUrl, wallet: activeWallet, address, planId: context.planId, networkPassphrase });
+        const retry = await fetch(`${apiUrl}/subscriptions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "Idempotency-Key": context.idempotencyKey },
+          body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: retryProof }),
+        });
+        if (!retry.ok) throw new Error((await retry.json().catch(() => ({}))).error || "Could not finish the subscription.");
+        response = retry;
+      } else if (!response.ok) {
+        throw new Error((await response.json().catch(() => ({}))).error || "Could not finish the subscription.");
+      }
+      const payload = await response.json().catch(() => ({}));
+      const subscription = payload.subscription || payload;
+      clearPendingTransaction();
+      setPending(null);
+      setRecoveryTransaction(null);
+      setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+      const event = { vaultId: subscription.vault_id || subscription.vaultId || subscription.id || transaction.hash, subscriptionId: subscription.id, planId: context.planId, txHash: transaction.hash, metadata: context.metadata || {}, recovered: true };
+      dispatch("orbit:subscribed", event);
+      onSuccess?.(event);
+    } catch (reason) {
+      recoveryDelivered.current = false;
+      setError(reason?.message || "Could not finish the subscription. Try again.");
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (recoveryTransaction && address) void finishRecoveredSubscription(recoveryTransaction);
+  }, [recoveryTransaction, address]);
 
   // Restore a mobile app-switch handoff (#220): we left for LOBSTR/Hana's own app and may be
   // returning to this same tab, or to a reloaded one if the OS reclaimed it under memory pressure.
@@ -1572,6 +1639,21 @@ customClasses = {},
         challenge: firstChallenge,
         networkPassphrase,
       });
+      const finalMetadata = {
+        ...formData,
+        ...(captureEmail && customerEmail.trim() ? { email: customerEmail.trim() } : {}),
+        ...(activeReferralCode ? { referral_code: activeReferralCode, referralCode: activeReferralCode } : {}),
+      };
+      const idempotencyKey = crypto.randomUUID();
+      const pendingSubscription = {
+        planId: plan.id || planId,
+        customerWalletAddress: address,
+        metadata: finalMetadata,
+        couponCode: appliedCoupon?.code,
+        referralCode: activeReferralCode || undefined,
+        idempotencyKey,
+      };
+      savePendingSubscription(pendingSubscription);
       setConfirming(true);
       setConfirmingSeconds(60);
 
@@ -1597,7 +1679,7 @@ customClasses = {},
             routerAddress: planToUse.swap_router_address,
             maxInputStroops: swapQuote.maxInputStroops,
             onSubmitted: ({ stage, hash }) => {
-              const entry = { stage, hash, planId: planToUse.id || planId, rpcUrl, networkPassphrase };
+              const entry = { stage, hash, planId: planToUse.id || planId, rpcUrl, networkPassphrase, subscription: pendingSubscription };
               savePendingTransaction(entry);
               setPending(entry);
             },
@@ -1623,7 +1705,7 @@ customClasses = {},
           includeTrustline: true,
           baseFee: feeBreakdown.feePerOpStroops,
           onSubmitted: ({ stage, hash, sponsored }) => {
-            const entry = { stage, hash, planId: planToUse.id || planId, sponsored, rpcUrl, networkPassphrase };
+            const entry = { stage, hash, planId: planToUse.id || planId, sponsored, rpcUrl, networkPassphrase, subscription: pendingSubscription };
             savePendingTransaction(entry);
             setPending(entry);
           },
@@ -1658,7 +1740,7 @@ customClasses = {},
           baseFee: feeBreakdown.feePerOpStroops,
           preflight,
           onSubmitted: ({ stage, hash }) => {
-            const entry = { stage, hash, planId: plan.id || planId, rpcUrl: activeRpcUrl, networkPassphrase };
+            const entry = { stage, hash, planId: plan.id || planId, rpcUrl: activeRpcUrl, networkPassphrase, subscription: pendingSubscription };
             savePendingTransaction(entry);
             setPending(entry);
           },
@@ -1667,16 +1749,10 @@ customClasses = {},
         });
       }
 
-      const finalMetadata = {
-        ...formData,
-        ...(captureEmail && customerEmail.trim() ? { email: customerEmail.trim() } : {}),
-        ...(activeReferralCode ? { referral_code: activeReferralCode, referralCode: activeReferralCode } : {}),
-      };
-
       const recordSubscription = (wallet_proof) =>
         fetch(`${apiUrl}/subscriptions`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", "Idempotency-Key": idempotencyKey },
           body: JSON.stringify({
             plan_id: plan.id || planId,
             customer_wallet_address: address,
@@ -1766,17 +1842,25 @@ customClasses = {},
         transaction,
         createServer: (url) => new rpc.Server(url),
         onProgress: ({ remainingMs }) => setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
+        clearOnConfirmed: false,
       });
       if (status === "pending") return; // still unknown: never reported as failed
-      setPending(null);
       if (status === "failed") {
+        setPending(null);
         setError(failure.message);
       } else if (transaction.stage === "approval") {
         setError(
           "USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.",
         );
       } else {
-        setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+        if (transaction.subscription) {
+          setPending({ ...transaction, confirmed: true });
+          setRecoveryTransaction(transaction);
+        } else {
+          clearPendingTransaction();
+          setPending(null);
+          setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+        }
       }
     } finally {
       setConfirming(false);
@@ -2475,8 +2559,9 @@ customClasses = {},
         <div role="status" className="orbit-pending">
           <h3>Transaction Pending</h3>
           <p>
-            Stellar is still processing this transaction. Your funds are not
-            lost.
+            {pending.confirmed
+              ? "The vault is confirmed. Finish recording the subscription to complete checkout."
+              : "Stellar is still processing this transaction. Your funds are not lost."}
           </p>
           <code>{pending.hash}</code>
           <p>
@@ -2488,14 +2573,24 @@ customClasses = {},
               View on Stellar Expert
             </a>
           </p>
-          <button
+          {pending.confirmed && pending.subscription && (
+            <button
+              className={customClasses.button}
+              style={styles.button}
+              disabled={processing}
+              onClick={() => void finishRecoveredSubscription(pending)}
+            >
+              {processing ? "Finishing subscription…" : "Finish subscription"}
+            </button>
+          )}
+          {!pending.confirmed && <button
             className={customClasses.button}
             style={styles.button}
             disabled={processing}
             onClick={checkPending}
           >
             Check Again
-          </button>
+          </button>}
         </div>
       )}
 
@@ -2518,9 +2613,8 @@ customClasses = {},
           </h3>
           {receipt.recovered && (
             <p>
-              Check with the merchant that your subscription was recorded. A
-              confirmed transaction alone does not prove the subscription record
-              exists.
+              Your vault confirmation was recovered and the subscription record
+              has been completed.
             </p>
           )}
           {receipt.mobile && <p>Mobile wallet approval verified on Stellar.</p>}

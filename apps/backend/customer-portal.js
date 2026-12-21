@@ -292,10 +292,11 @@ function registerCustomerPortalRoutes(app, getSupabase, getSorobanServer, {
             // the date access ends, so the customer can pay or cancel (#490).
             const { data, error } = await getSupabase().from('subscriptions')
                 .select(PORTAL_SUBSCRIPTION_SELECT)
-                .eq('customer_wallet_address', req.customerWallet).in('status', PORTAL_STATUSES)
+                .eq('customer_wallet_address', req.customerWallet)
                 .order('created_at', { ascending: false }).range(page.from, page.to);
             if (error) throw error;
-            return res.json({ subscriptions: (data || []).map(toPortalSubscription), page: page.page, limit: page.limit });
+            const visibleSubscriptions = (data || []).filter((subscription) => PORTAL_STATUSES.includes(subscription.status));
+            return res.json({ subscriptions: visibleSubscriptions.map(toPortalSubscription), page: page.page, limit: page.limit });
         } catch (error) { return failed(res, error); }
     });
 
@@ -562,9 +563,13 @@ function registerCustomerPortalRoutes(app, getSupabase, getSorobanServer, {
             if (error) throw error;
             if (!sub) return res.status(404).json({ error: 'Subscription not found' });
             // Past-due subscriptions can be cancelled too (#490).
-            if (!PORTAL_STATUSES.includes(sub.status)) return res.status(409).json({ error: 'Subscription is not active or past due' });
+            if (!PORTAL_STATUSES.includes(sub.status) && !['cancelled', 'cancelling'].includes(sub.status)) {
+                return res.status(409).json({ error: 'Subscription is not active, past due, or awaiting vault closure' });
+            }
             const closingLeftoverVault = sub.status === 'cancelled' || sub.status === 'cancelling';
-            if (sub.status !== 'active' && !closingLeftoverVault) return res.status(409).json({ error: 'Subscription is not active' });
+            if (!['active', 'past_due'].includes(sub.status) && !closingLeftoverVault) {
+                return res.status(409).json({ error: 'Subscription is not active or past due' });
+            }
             const merchant = sub.plans?.merchants?.wallet_address;
             const contractId = process.env.ORBIT_CONTRACT_ID;
             if (!StrKey.isValidEd25519PublicKey(merchant || '') || !StrKey.isValidContract(contractId || '')) {

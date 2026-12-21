@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import { Keypair, StrKey, Account, Networks, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Keypair, StrKey, Account, Networks, TransactionBuilder, xdr, nativeToScVal } from '@stellar/stellar-sdk';
 import app from '../index.js';
 import { makeApiKey, makeWalletProof } from './helpers.js';
 
@@ -10,6 +10,10 @@ describe('Merchant API Route Validation & Responses', () => {
   const validSubscriptionId = '4a7f2e18-6c51-41b9-9cf3-90d1bf379b32';
   // Standard valid Stellar Ed25519 public address (G...)
   const validStellarAddress = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+  const vaultScVal = (amount = 290000000) => xdr.ScVal.scvMap([
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('amount_per_interval'), val: nativeToScVal(BigInt(amount), { type: 'i128' }) }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('interval_seconds'), val: nativeToScVal(2592000n, { type: 'u64' }) }),
+  ]);
 
   let mockSupabase;
   let apiKey;
@@ -419,6 +423,7 @@ describe('Merchant API Route Validation & Responses', () => {
         mockServer = {
           getAccount: vi.fn().mockResolvedValue(new Account(merchantKeypair.publicKey(), '1')),
           prepareTransaction: vi.fn().mockImplementation(async (tx) => tx),
+          simulateTransaction: vi.fn().mockResolvedValue({ result: { retval: vaultScVal() } }),
           sendTransaction: vi.fn().mockResolvedValue({ status: 'PENDING', hash: 'deadbeef' }),
           getTransaction: vi.fn(),
         };

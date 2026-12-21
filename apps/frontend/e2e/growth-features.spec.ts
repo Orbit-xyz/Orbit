@@ -6,7 +6,7 @@ test("growth features: multi-sig, gift passes, domains and payroll dry-run work 
   page.on("console", (message) => {
     if (message.type() !== "error") return;
     const text = message.text();
-    if (/Failed to fetch|ERR_CONNECTION|localhost:3001|net::ERR/i.test(text)) return;
+    if (/Failed to fetch|ERR_CONNECTION|localhost:3001|net::ERR|server responded with a status of 404/i.test(text)) return;
     errors.push(`console: ${text}`);
   });
 

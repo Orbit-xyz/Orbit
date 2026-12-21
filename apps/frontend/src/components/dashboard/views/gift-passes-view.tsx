@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { GiftPass } from "../dashboard-types";
 import { useAuth } from "@/lib/auth-context";
+import { isDemoModeSession } from "@/lib/demo-mode";
 import {
   createGiftPassesBatch,
   deleteGiftPass,
@@ -58,7 +59,8 @@ function durationLabel(months: number): string {
 export function GiftPassesView() {
   const { user } = useAuth();
   const merchantName = user?.businessName || "Orbit merchant";
-  const storageKey = user?.id ? `orbit_passes:${user.id}` : null;
+  const isDemoMode = isDemoModeSession(user?.id);
+  const storageKey = !isDemoMode && user?.id ? `orbit_passes:${user.id}` : null;
 
   const [passes, setPasses] = useState<GiftPass[]>([]);
   const [loaded, setLoaded] = useState(false);
