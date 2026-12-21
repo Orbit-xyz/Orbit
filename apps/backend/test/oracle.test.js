@@ -36,7 +36,7 @@ const feedResponse = (body = feedBody) => ({
 });
 const okFeedFetch = () => vi.fn().mockImplementation(async () => feedResponse());
 
-const rateRow = (base, rate, fetchedAt = '2026-10-01T00:00:00.000Z') => ({
+const rateRow = (base, rate, fetchedAt = new Date().toISOString()) => ({
   base_currency: base,
   quote_currency: 'USDC',
   rate,
@@ -452,6 +452,31 @@ describe('quoteUsdcAmount', () => {
     ).rejects.toThrow(/EUR\/USDC is unavailable/);
   });
 
+  it('refreshes stale cached rates via live sync and fails with RateUnavailableError if sync fails', async () => {
+    const staleDate = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const supabase = makeSupabase({ rows: { exchange_rates: [rateRow('EUR', 1.05, staleDate)] } });
+
+    const quote = await quoteUsdcAmount({
+      supabase,
+      fetchImpl: okFeedFetch(),
+      plan: { currency: 'EUR', price_amount: 18 },
+      maxAgeSeconds: 900,
+    });
+    expect(quote.rate).toBeCloseTo(1 / 0.92, 6);
+    expect(quote.rate_age_seconds).toBeLessThanOrEqual(5);
+
+    const staleOnlySupabase = makeSupabase({ rows: { exchange_rates: [rateRow('EUR', 1.05, staleDate)] } });
+    const failingFetch = vi.fn().mockRejectedValue(new Error('feed offline'));
+    await expect(
+      quoteUsdcAmount({
+        supabase: staleOnlySupabase,
+        fetchImpl: failingFetch,
+        plan: { currency: 'EUR', price_amount: 18 },
+        maxAgeSeconds: 900,
+      }),
+    ).rejects.toThrow(RateUnavailableError);
+  });
+
   it('rejects when no plan is provided', async () => {
     const supabase = makeSupabase();
     await expect(quoteUsdcAmount({ supabase })).rejects.toThrow(/Plan is required/);
@@ -462,7 +487,7 @@ describe('getSupportedRates', () => {
   it('enumerates the pairs from the cache without a feed call', async () => {
     const supabase = makeSupabase({
       rows: {
-        exchange_rates: [rateRow('USD', 1.05), rateRow('EUR', 1.09, '2026-10-01T01:00:00.000Z')],
+        exchange_rates: [rateRow('USD', 1.05, '2026-10-01T00:00:00.000Z'), rateRow('EUR', 1.09, '2026-10-01T01:00:00.000Z')],
       },
     });
     const fetchMock = okFeedFetch();
@@ -509,7 +534,7 @@ describe('route: GET /rates', () => {
     apiKey = makeApiKey({ merchantId: validMerchantId, walletAddress: validStellarAddress });
     supabase = makeSupabase({
       singles: { api_keys: apiKey.row },
-      rows: { exchange_rates: [rateRow('USD', 1.05), rateRow('EUR', 1.09, '2026-10-01T02:00:00.000Z')] },
+      rows: { exchange_rates: [rateRow('USD', 1.05, '2026-10-01T00:00:00.000Z'), rateRow('EUR', 1.09, '2026-10-01T02:00:00.000Z')] },
     });
     app.locals.supabase = supabase;
     app.locals.rateLimiters.ip.reset();
