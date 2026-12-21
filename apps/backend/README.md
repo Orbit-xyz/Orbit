@@ -1401,8 +1401,12 @@ Credentials are EdDSA (Ed25519) JWTs with claims `sub` (an HMAC pseudonym of the
 wallet, different per merchant), `merchant_id`, `plan_tier` and `valid_until`
 (never past the next billing date). Verification checks the signature, expiry,
 the revocation list (`credential_revocations`, cached in memory) and that the
-subscription is still active. Cancelling a subscription revokes its credentials
-immediately.
+subscription is `active` or `pending_pull` (a billing run in progress).
+Cancelling a subscription revokes its credentials immediately.
+
+Verification is read-only. In any other state, such as `past_due`, it returns
+`{ valid: false, reason: "subscription_inactive", subscription_status }`, and the
+credential works again if the subscription recovers before it expires.
 
 `credential-verifier.js` is a dependency-free helper services can copy:
 `verifyCredentialToken(token, { jwks })` checks authenticity and expiry offline,
