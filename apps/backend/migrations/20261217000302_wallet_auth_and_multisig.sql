@@ -1,6 +1,6 @@
 -- Shared, single-use merchant wallet challenges and revocable wallet sessions.
 -- migrate:up
-CREATE TABLE wallet_auth_challenges (
+CREATE TABLE IF NOT EXISTS wallet_auth_challenges (
     nonce TEXT PRIMARY KEY,
     address VARCHAR(56) NOT NULL,
     message TEXT NOT NULL,
@@ -8,10 +8,10 @@ CREATE TABLE wallet_auth_challenges (
     used_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX wallet_auth_challenges_expiry_idx ON wallet_auth_challenges (expires_at);
+CREATE INDEX IF NOT EXISTS wallet_auth_challenges_expiry_idx ON wallet_auth_challenges (expires_at);
 ALTER TABLE wallet_auth_challenges ENABLE ROW LEVEL SECURITY;
 
-CREATE TABLE merchant_sessions (
+CREATE TABLE IF NOT EXISTS merchant_sessions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
     token_hash CHAR(64) NOT NULL UNIQUE,
@@ -19,10 +19,10 @@ CREATE TABLE merchant_sessions (
     revoked_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX merchant_sessions_merchant_idx ON merchant_sessions (merchant_id, expires_at);
+CREATE INDEX IF NOT EXISTS merchant_sessions_merchant_idx ON merchant_sessions (merchant_id, expires_at);
 ALTER TABLE merchant_sessions ENABLE ROW LEVEL SECURITY;
 
-CREATE TABLE multisig_proposals (
+CREATE TABLE IF NOT EXISTS multisig_proposals (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
     title VARCHAR(255) NOT NULL,
@@ -38,10 +38,10 @@ CREATE TABLE multisig_proposals (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX multisig_proposals_merchant_idx ON multisig_proposals (merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS multisig_proposals_merchant_idx ON multisig_proposals (merchant_id, created_at DESC);
 ALTER TABLE multisig_proposals ENABLE ROW LEVEL SECURITY;
 
-CREATE TABLE multisig_proposal_signatures (
+CREATE TABLE IF NOT EXISTS multisig_proposal_signatures (
     proposal_id UUID NOT NULL REFERENCES multisig_proposals(id) ON DELETE CASCADE,
     wallet_address VARCHAR(56) NOT NULL,
     signature TEXT NOT NULL,
@@ -51,7 +51,7 @@ CREATE TABLE multisig_proposal_signatures (
 );
 ALTER TABLE multisig_proposal_signatures ENABLE ROW LEVEL SECURITY;
 
-CREATE TABLE payroll_batches (
+CREATE TABLE IF NOT EXISTS payroll_batches (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
     contract_id VARCHAR(56) NOT NULL,
@@ -63,8 +63,8 @@ CREATE TABLE payroll_batches (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     confirmed_at TIMESTAMPTZ
 );
-CREATE INDEX payroll_batches_merchant_idx ON payroll_batches (merchant_id, created_at DESC);
-CREATE UNIQUE INDEX payroll_batches_merchant_tx_hash_idx ON payroll_batches (merchant_id, tx_hash) WHERE tx_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS payroll_batches_merchant_idx ON payroll_batches (merchant_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS payroll_batches_merchant_tx_hash_idx ON payroll_batches (merchant_id, tx_hash) WHERE tx_hash IS NOT NULL;
 ALTER TABLE payroll_batches ENABLE ROW LEVEL SECURITY;
 
 -- migrate:down

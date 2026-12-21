@@ -91,6 +91,12 @@ const registerSubscriptionRoutes = (app, {
         // subscription that would be refused is refused here, while the customer
         // has signed nothing and no vault exists yet.
         try {
+            const { data: signupPlan, error: signupPlanError } = await supabase.from('plans')
+                .select('deprecated_for_migration').eq('id', parseResult.data.plan_id).maybeSingle();
+            if (signupPlanError) throw signupPlanError;
+            if (signupPlan?.deprecated_for_migration && !parseResult.data.recovery) {
+                return res.status(409).json({ error: "This plan is closed to new signups" });
+            }
             const open = await findOpenSubscription(supabase, {
                 planId: parseResult.data.plan_id,
                 wallet: parseResult.data.customer_wallet_address,
@@ -151,11 +157,12 @@ const registerSubscriptionRoutes = (app, {
             resolveMerchant: async () => {
                 const { data: plan, error } = await supabase
                     .from('plans')
-                    .select('merchant_id')
+                    .select('merchant_id,deprecated_for_migration')
                     .eq('id', plan_id)
                     .single();
                 if (isNoRowsError(error) || !plan) return { status: 404, body: { error: "Plan not found" } };
                 if (error) throw error;
+                if (plan.deprecated_for_migration) return { status: 409, body: { error: "This plan is closed to new signups" } };
                 return { merchantId: plan.merchant_id };
             },
         }, async () => {

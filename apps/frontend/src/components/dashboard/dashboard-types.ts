@@ -119,11 +119,13 @@ export interface WebhookDeliveryLog {
   event_type: string;
   payload: Record<string, unknown>;
   request_headers?: Record<string, string>;
-  response_status?: number;
+  response_status?: number | null;
+  request_body?: string;
+  response_headers?: Record<string, string>;
   latency_ms?: number;
   response_body?: string;
   attempt_count: number;
-  status: "success" | "failed";
+  status: "success" | "failed" | "retrying" | "dead_lettered" | "pending";
   created_at: string;
   webhooks?: {
     url: string;
@@ -241,10 +243,11 @@ export interface CustomDomain {
  * Gift links & pre-paid passes (#146)
  * ------------------------------------------------------------------ */
 
-export type GiftClaimState = "unclaimed" | "claimed" | "expired";
+export type GiftClaimState = "unclaimed" | "claimed" | "expired" | "revoked";
 
 export interface GiftPass {
   id: string;
+  batchId?: string;
   code: string;
   claimUrl: string;
   planId: string;

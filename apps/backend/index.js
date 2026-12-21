@@ -46,6 +46,7 @@ const {
 const { registerComplianceRoutes } = require('./compliance');
 const { registerDomainRoutes, startDomainVerificationWorker } = require('./domains');
 const { registerGiftPassRoutes } = require('./gift-passes');
+const { registerPlanMigrationRoutes } = require('./plan-migrations');
 const { registerDunningWorkflowRoutes } = require('./dunning-workflow');
 const { registerSigningSessionRoutes } = require('./signing-sessions');
 const { registerTransactionExportRoute, confirmedSettlementAmount } = require('./transaction-report');
@@ -1618,35 +1619,39 @@ app.post('/webhooks/dead-letters/:id/replay', authenticateMerchant, async (req, 
 app.post('/webhooks/test', authenticateMerchant, async (req, res) => {
     if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { event_type = "payment.settled" } = req.body || {};
-        const merchant_id = req.merchant.id;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-
-        const testPayload = {
-            event: event_type,
-            test: true,
-            timestamp: new Date().toISOString(),
-            data: {
-                subscription_id: crypto.randomUUID(),
-                customer_wallet_address: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-                amount: 290000000,
-                currency: "USDC",
-                status: "success",
-            },
-        };
-
+        const { event_type = "payment.settled", webhook_id, payload } = req.body || {};
+        if (typeof event_type !== 'string' || !event_type.trim() || event_type.length > 100) {
+            return res.status(400).json({ error: "A valid event_type is required" });
+        }
+        if (req.body?.url !== undefined || (payload !== undefined && (!payload || typeof payload !== 'object' || Array.isArray(payload)))) {
+            return res.status(400).json({ error: "Choose a registered endpoint and provide a JSON object payload" });
+        }
+        if (payload && Buffer.byteLength(JSON.stringify(payload), 'utf8') > 65536) {
+            return res.status(413).json({ error: "Test payload exceeds 64 KiB" });
+        }
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(503).json({ error: "Database client not initialized" });
+        if (webhook_id !== undefined && (typeof webhook_id !== "string" || !/^[a-f0-9-]{36}$/i.test(webhook_id))) {
+            return res.status(400).json({ error: "webhook_id must be a UUID" });
+        }
+        if (webhook_id && !(await loadOwnedWebhook(supabase, webhook_id, req.merchant.id))) {
+            return res.status(404).json({ error: "Registered webhook not found" });
+        }
+        const testPayload = { ...(payload || {}), event: event_type, test: true };
         const deliveries = await dispatchWebhookEvent(supabase, {
-            merchantId: merchant_id,
+            merchantId: req.merchant.id,
+            webhookId: webhook_id,
             eventType: event_type,
             payload: testPayload,
-            fetchImpl: app.locals.fetchImpl,
+            fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+            retry: { maxAttempts: 1 },
+            strict: true,
         });
-
         res.status(200).json({
-            message: "Test webhook event triggered",
+            message: deliveries.length ? "Test delivery attempts completed" : "No registered endpoint received this event",
             dispatched_count: deliveries.length,
             deliveries,
+            payload: testPayload,
         });
     } catch (err) {
         console.error("Error sending test webhook:", err);
@@ -1808,11 +1813,11 @@ registerComplianceRoutes(app, getSupabase, authenticateMerchant);
 registerDomainRoutes(app, getSupabase, authenticateMerchant);
 if (process.env.NODE_ENV !== 'test' && process.env.DISABLE_DOMAIN_VERIFICATION_WORKER !== 'true') {
     app.locals.domainVerificationWorker = startDomainVerificationWorker({
-        getSupabase,
-        verifyDomain: app.locals.verifyMerchantDomain,
+        getSupabase, verifyDomain: app.locals.verifyMerchantDomain,
     });
 }
-registerGiftPassRoutes(app, getSupabase, authenticateMerchant);
+registerGiftPassRoutes(app, getPrimarySupabase, authenticateMerchant, { getSorobanServer, rateLimitStore });
+registerPlanMigrationRoutes(app, getPrimarySupabase, authenticateMerchant, { getSorobanServer, rateLimitStore });
 registerOrganizationRoutes(app, getSupabase, authenticateMerchant);
 registerInvoiceRoutes(app, getSupabase, authenticateMerchant);
 registerRpcProxyRoute(app);

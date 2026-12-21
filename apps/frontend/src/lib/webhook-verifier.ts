@@ -25,6 +25,7 @@ export interface ParsedSignatureHeader {
   valid: boolean;
   scheme: "v1" | "sha256" | "invalid";
   timestamp: number | null;
+  nonce?: string;
   signatureHex: string;
   rawHeader: string;
   error?: string;
@@ -233,6 +234,7 @@ export function parseOrbitSignatureHeader(
     const parts = raw.split(",").map((p) => p.trim());
     let timestamp: number | null = null;
     let signatureHex = "";
+    let nonce: string | undefined;
 
     for (const part of parts) {
       const eqIdx = part.indexOf("=");
@@ -251,12 +253,14 @@ export function parseOrbitSignatureHeader(
           };
         }
         timestamp = Number(v);
+      } else if (k === "n") {
+        nonce = v;
       } else if (k === "v1" || k === "sha256") {
         signatureHex = v.toLowerCase();
       }
     }
 
-    if (timestamp === null || !/^[0-9a-f]{64}$/.test(signatureHex)) {
+    if (timestamp === null || !/^[0-9a-f]{64}$/.test(signatureHex) || (nonce !== undefined && !/^[0-9a-f-]{36}$/i.test(nonce))) {
       return {
         valid: false,
         scheme: "invalid",
@@ -272,6 +276,7 @@ export function parseOrbitSignatureHeader(
       valid: true,
       scheme: "v1",
       timestamp,
+      nonce,
       signatureHex,
       rawHeader: raw,
     };
@@ -433,7 +438,7 @@ export function verifyWebhookSignature(params: {
   // Step 2: Construct canonical signing string
   const canonicalSignedString =
     parsedHeader.timestamp !== null
-      ? `${parsedHeader.timestamp}.${rawBody}`
+      ? `${parsedHeader.timestamp}.${parsedHeader.nonce ? `${parsedHeader.nonce}.` : ""}${rawBody}`
       : rawBody;
 
   steps.push({
@@ -467,7 +472,7 @@ export function verifyWebhookSignature(params: {
       for (const candidate of [compactBody, prettyBody]) {
         const candidateCanonical =
           parsedHeader.timestamp !== null
-            ? `${parsedHeader.timestamp}.${candidate}`
+            ? `${parsedHeader.timestamp}.${parsedHeader.nonce ? `${parsedHeader.nonce}.` : ""}${candidate}`
             : candidate;
         if (
           constantTimeHexEquals(
@@ -621,6 +626,7 @@ export function verifyOrbitWebhook(rawBodyBuffer, signatureHeader) {
   );
   const timestamp = Number(parts.t);
   const receivedHex = parts.v1;
+  const nonce = parts.n;
   if (!Number.isFinite(timestamp) || !receivedHex) {
     throw new Error("Malformed X-Orbit-Signature header");
   }
@@ -630,7 +636,7 @@ export function verifyOrbitWebhook(rawBodyBuffer, signatureHeader) {
   }
 
   // IMPORTANT: Use the exact raw request bytes before JSON.parse()
-  const signedPayload = \`\${timestamp}.\${rawBodyBuffer.toString("utf8")}\`;
+  const signedPayload = \`\${timestamp}.\${nonce ? nonce + "." : ""}\${rawBodyBuffer.toString("utf8")}\`;
   const expectedHex = crypto
     .createHmac("sha256", WEBHOOK_SECRET)
     .update(signedPayload, "utf8")
@@ -671,7 +677,7 @@ async def verify_orbit_webhook(request: Request) -> bytes:
         raise HTTPException(status_code=400, detail="Webhook timestamp expired (>5 mins)")
 
     raw_body = await request.body()  # Exact raw bytes before JSON parsing
-    signed_payload = f"{timestamp}.".encode("utf-8") + raw_body
+    signed_payload = (str(timestamp) + "." + (parts["n"] + "." if parts.get("n") else "")).encode("utf-8") + raw_body
     expected_sig = hmac.new(
         WEBHOOK_SECRET.encode("utf-8"),
         signed_payload,
@@ -709,12 +715,14 @@ const ToleranceSeconds = 300
 func VerifyOrbitWebhook(r *http.Request, secret string) ([]byte, error) {
 	sigHeader := r.Header.Get("X-Orbit-Signature")
 	var ts int64
-	var v1 string
+	var v1, nonce string
 	for _, part := range strings.Split(sigHeader, ",") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) == 2 && kv[0] == "t" {
 			ts, _ = strconv.ParseInt(kv[1], 10, 64)
-		} else if len(kv) == 2 && kv[0] == "v1" {
+		} else if len(kv) == 2 && kv[0] == "n" {
+            nonce = kv[1]
+        } else if len(kv) == 2 && kv[0] == "v1" {
 			v1 = kv[1]
 		}
 	}
@@ -729,7 +737,9 @@ func VerifyOrbitWebhook(r *http.Request, secret string) ([]byte, error) {
 		return nil, err
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(fmt.Sprintf("%d.%s", ts, string(rawBody))))
+	prefix := fmt.Sprintf("%d.", ts)
+    if nonce != "" { prefix += nonce + "." }
+    mac.Write([]byte(prefix + string(rawBody)))
 	expected := hex.EncodeToString(mac.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(expected), []byte(strings.ToLower(v1))) != 1 {
 		return nil, errors.New("webhook digest mismatch")
@@ -752,12 +762,13 @@ const TOLERANCE_SECS: i64 = 300;
 
 pub fn verify_orbit_webhook(headers: &HeaderMap, raw_body: &Bytes, secret: &str) -> Result<(), StatusCode> {
     let header = headers.get("x-orbit-signature").and_then(|v| v.to_str().ok()).ok_or(StatusCode::BAD_REQUEST)?;
-    let (mut ts, mut sig_hex) = (None, None);
+    let (mut ts, mut sig_hex, mut nonce) = (None, None, None);
     for part in header.split(',') {
         if let Some((k, v)) = part.trim().split_once('=') {
             match k {
                 "t" => ts = v.parse::<i64>().ok(),
                 "v1" => sig_hex = Some(v),
+                "n" => nonce = Some(v),
                 _ => {}
             }
         }
@@ -769,6 +780,7 @@ pub fn verify_orbit_webhook(headers: &HeaderMap, raw_body: &Bytes, secret: &str)
     }
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     mac.update(format!("{}.", timestamp).as_bytes());
+    if let Some(n) = nonce { mac.update(format!("{}.", n).as_bytes()); }
     mac.update(raw_body);
     let expected_bytes = hex::decode(received).map_err(|_| StatusCode::BAD_REQUEST)?;
     mac.verify_slice(&expected_bytes).map_err(|_| StatusCode::UNAUTHORIZED)
@@ -798,7 +810,7 @@ if (!$timestamp || !$receivedSig || abs(time() - $timestamp) > 300) {
     exit('Invalid or expired X-Orbit-Signature');
 }
 
-$expectedSig = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
+$expectedSig = hash_hmac('sha256', $timestamp . '.' . (isset($parts['n']) ? $parts['n'] . '.' : '') . $rawBody, $secret);
 if (!hash_equals($expectedSig, strtolower($receivedSig))) {
     http_response_code(401);
     exit('Webhook signature digest mismatch');
@@ -826,7 +838,7 @@ def verify_orbit_webhook!(request)
 
   raw_body = request.body.read
   request.body.rewind
-  expected_sig = OpenSSL::HMAC.hexdigest("SHA256", SECRET, "#{timestamp}.#{raw_body}")
+  expected_sig = OpenSSL::HMAC.hexdigest("SHA256", SECRET, "#{timestamp}.#{parts["n"] ? parts["n"] + "." : ""}#{raw_body}")
 
   unless Rack::Utils.secure_compare(expected_sig, received_sig.downcase)
     raise "Webhook digest mismatch"
