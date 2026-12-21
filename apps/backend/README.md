@@ -66,6 +66,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `ORACLE_SYNC_INTERVAL_MS` | Background worker refresh interval for the fiat → USDC rate cache (defaults to 300000 = 5 min) | `300000` |
 | `ORACLE_SLIPPAGE_TOLERANCE_BPS` | Maximum rate movement from a subscription's quoted rate that a fiat pull may settle at (defaults to 200 = 2%) | `200` |
 | `ORACLE_FETCH_TIMEOUT_MS` | Price feed request timeout in milliseconds (defaults to 6000) | `6000` |
+| `ORACLE_MAX_RATE_AGE_SECONDS` | Oldest cached rate a fiat pull may be priced with (defaults to 900). An older rate triggers a live sync; if that fails the pull is refused with 503. Alert on `orbit_exchange_rate_stale_total` | `900` |
 | `SPLIT_RELAYER_SECRET_KEY` | Account that signs on-chain payout-split transfers; falls back to `RELAYER_SECRET_KEY`. Splits stay pending when unset | `S...` |
 | `SPLIT_TOKEN_CONTRACT_ID` | Stellar Asset Contract used for split payouts; falls back to `USDC_CONTRACT_ID` | `C...` |
 | `PRICE_INDEXATION_INTERVAL_MS` | Delay between price indexation worker runs (defaults to 900000 = 15 min) | `900000` |

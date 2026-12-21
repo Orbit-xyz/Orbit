@@ -904,7 +904,18 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
                     resourceId: subscription_id,
                     ipAddress: getClientIp(req),
                     changesBefore: null,
-                    changesAfter: { subscription_id, merchant_address: merchant.wallet_address },
+                    changesAfter: {
+                        subscription_id,
+                        merchant_address: merchant.wallet_address,
+                        // The rate this pull was priced with, for later audit (#532)
+                        ...(pricing.rate != null && {
+                            currency: pricing.currency,
+                            usdc_amount: pricing.usdc_amount,
+                            exchange_rate: pricing.rate,
+                            exchange_rate_fetched_at: pricing.fetched_at,
+                            exchange_rate_age_seconds: pricing.rate_age_seconds,
+                        }),
+                    },
                 });
 
                 return {
@@ -918,6 +929,8 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
                         usdc_amount: pricing.usdc_amount,
                         currency: pricing.currency,
                         rate: pricing.rate,
+                        rate_fetched_at: pricing.fetched_at,
+                        rate_age_seconds: pricing.rate_age_seconds,
                     },
                 };
             });
