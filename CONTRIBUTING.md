@@ -111,12 +111,14 @@ API, contracts, workers, or webhooks. The older opt-in suite writes expected
 results directly to database tables and must not be treated as behavioral
 coverage. It requires `E2E_SUPABASE_URL` (an HTTP endpoint) and
 `E2E_SUPABASE_SERVICE_ROLE_KEY`; do not point it at a database containing real
-data. A full end-to-end run still needs PostgREST/Supabase, contract and token
-deployment, and a real worker/signing service.
+data. A full end-to-end run still needs PostgREST/Supabase provisioning and a
+real worker/signing service, plus application-level transaction scenarios.
 
 Startup now uses unique containers and loopback-only dynamically allocated
-ports. It fails on database migration errors and waits for the Stellar RPC
-health endpoint rather than relying on a fixed startup delay. The existing
+ports. It fails on database migration errors, waits for the Stellar RPC
+health endpoint, and provisions a locally deployed contract and test asset.
+Build the contract WASM with `cargo build --locked --target wasm32v1-none --release`
+in `contracts/soroban` before running the harness. The existing
 migration sequence requires a compatible baseline schema; a fresh PostgreSQL
 container alone is not sufficient.
 

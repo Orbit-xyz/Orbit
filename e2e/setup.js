@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { randomUUID } = require('crypto');
+const { deployLocalChain } = require('./chain');
 
 const RUN_ID = randomUUID();
 const TEMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-e2e-'));
@@ -177,6 +178,11 @@ async function setup() {
             await new Promise(resolve => setTimeout(resolve, 1000));
         }
         if (!rpcReady) throw new Error('Stellar RPC did not become ready');
+        const chain = await deployLocalChain({
+            rpcUrl: `http://127.0.0.1:${stellarPort}/rpc`,
+            horizonUrl: `http://127.0.0.1:${stellarPort}`,
+            wasmPath: path.join(__dirname, '..', 'contracts', 'soroban', 'target', 'wasm32v1-none', 'release', 'orbit_contract.wasm'),
+        });
 
         console.log('E2E test environment ready!');
         console.log(`Database: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${dbPort}/${DB_NAME}`);
@@ -194,6 +200,10 @@ async function setup() {
             stellar: {
                 horizonUrl: `http://127.0.0.1:${stellarPort}`,
                 rpcUrl: `http://127.0.0.1:${stellarPort}/rpc`,
+                contractId: chain.contractId,
+                tokenId: chain.tokenId,
+                networkPassphrase: chain.networkPassphrase,
+                deployer: chain.deployer,
             },
         };
     } catch (error) {
