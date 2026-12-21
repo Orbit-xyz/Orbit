@@ -6,14 +6,14 @@ ALTER TABLE plans ADD COLUMN IF NOT EXISTS migration_target_plan_id UUID REFEREN
 
 -- Serialize new signups with deprecation, including coupon subscription inserts.
 CREATE OR REPLACE FUNCTION reject_deprecated_plan_signup()
-RETURNS TRIGGER LANGUAGE plpgsql AS $
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE deprecated BOOLEAN;
 BEGIN
     SELECT deprecated_for_migration INTO deprecated FROM plans WHERE id = NEW.plan_id FOR SHARE;
     IF deprecated THEN RAISE EXCEPTION 'plan_closed_for_migration' USING ERRCODE = '23514'; END IF;
     RETURN NEW;
 END;
-$;
+$$;
 DROP TRIGGER IF EXISTS reject_deprecated_plan_signup ON subscriptions;
 CREATE TRIGGER reject_deprecated_plan_signup BEFORE INSERT ON subscriptions
     FOR EACH ROW EXECUTE FUNCTION reject_deprecated_plan_signup();

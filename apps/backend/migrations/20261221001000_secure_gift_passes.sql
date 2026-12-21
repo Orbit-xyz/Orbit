@@ -83,37 +83,7 @@ CREATE OR REPLACE FUNCTION claim_paid_gift_pass(p_code_hash TEXT, p_wallet TEXT)
 RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE code_row gift_pass_codes%ROWTYPE;
 BEGIN
-    IF p_wallet IS NULL OR p_wallet !~ '^G[A-Z2-7]{55} state = 'claimed', claimed_by_wallet = p_wallet, claimed_at = NOW()
-        WHERE c.code_hash = p_code_hash AND c.state = 'unclaimed' AND c.expires_at > NOW()
-          AND EXISTS (SELECT 1 FROM gift_pass_batches b WHERE b.id = c.batch_id AND b.payment_status = 'confirmed')
-        RETURNING c.* INTO code_row;
-    IF NOT FOUND THEN RETURN NULL; END IF;
-    RETURN to_jsonb(code_row) - 'code_hash';
-END;
-$$;
-
-ALTER TABLE gift_pass_batches ENABLE ROW LEVEL SECURITY;
-ALTER TABLE gift_pass_codes ENABLE ROW LEVEL SECURITY;
-ALTER TABLE gift_pass_claim_rate_limits ENABLE ROW LEVEL SECURITY;
-ALTER TABLE gift_pass_legacy_audit ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE gift_pass_batches, gift_pass_codes, gift_pass_claim_rate_limits, gift_pass_legacy_audit FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON gift_pass_batches, gift_pass_codes, gift_pass_claim_rate_limits, gift_pass_legacy_audit TO service_role;
-REVOKE ALL ON FUNCTION confirm_paid_gift_batch(UUID, UUID, TEXT, JSONB), claim_paid_gift_pass(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION confirm_paid_gift_batch(UUID, UUID, TEXT, JSONB), claim_paid_gift_pass(TEXT, TEXT) TO service_role;
-
--- migrate:down
-DROP FUNCTION IF EXISTS claim_paid_gift_pass(TEXT, TEXT);
-DROP FUNCTION IF EXISTS confirm_paid_gift_batch(UUID, UUID, TEXT, JSONB);
-DROP INDEX IF EXISTS gift_pass_batches_confirmed_tx_idx;
-DROP TABLE IF EXISTS gift_pass_legacy_audit;
-ALTER TABLE gift_pass_codes ADD COLUMN IF NOT EXISTS claim_url VARCHAR(2048);
-ALTER TABLE gift_pass_batches DROP COLUMN IF EXISTS plan_name;
-ALTER TABLE gift_pass_batches DROP COLUMN IF EXISTS payment_memo;
-ALTER TABLE gift_pass_batches DROP COLUMN IF EXISTS destination_wallet;
-ALTER TABLE gift_pass_batches DROP COLUMN IF EXISTS token_contract_id;
-ALTER TABLE gift_pass_batches DROP COLUMN IF EXISTS amount_units;
--- Discarded plaintext legacy codes and URLs are intentionally not recoverable.
- THEN RETURN NULL; END IF;
+    IF p_wallet IS NULL OR p_wallet !~ '^G[A-Z2-7]{55}$' THEN RETURN NULL; END IF;
     UPDATE gift_pass_codes c SET state = 'claimed', claimed_by_wallet = p_wallet, claimed_at = NOW()
         WHERE c.code_hash = p_code_hash AND c.state = 'unclaimed' AND c.expires_at > NOW()
           AND EXISTS (SELECT 1 FROM gift_pass_batches b WHERE b.id = c.batch_id AND b.payment_status = 'confirmed')
