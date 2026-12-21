@@ -173,13 +173,36 @@ describe('Revocation', () => {
         expect((await verify(body.token)).body).toEqual({ valid: false, reason: 'revoked' });
     });
 
-    it('rejects credentials whose subscription lapsed without an explicit revocation', async () => {
+    it('rejects credentials for cancelled subscriptions without writing from the public verify route', async () => {
         const { body } = await issue({ subscription_id: subscriptionId });
         db.tables.subscriptions[0].status = 'cancelled';
-        expect((await verify(body.token)).body).toEqual({ valid: false, reason: 'subscription_inactive' });
-        // ...and records the revocation so later checks short-circuit
-        expect(app.locals.credentialRevocations.revoked.has(body.credential.jti)).toBe(true);
-        expect(db.tables.credential_revocations[0].reason).toBe('subscription_inactive');
+        expect((await verify(body.token)).body).toEqual({
+            valid: false,
+            reason: 'subscription_inactive',
+            status: 'cancelled',
+        });
+        expect(app.locals.credentialRevocations.revoked.has(body.credential.jti)).toBe(false);
+        expect(db.tables.credential_revocations).toHaveLength(0);
+    });
+
+    it('keeps credentials valid during pending_pull and recovers after temporary past_due', async () => {
+        const { body } = await issue({ subscription_id: subscriptionId });
+
+        db.tables.subscriptions[0].status = 'pending_pull';
+        expect((await verify(body.token)).body.valid).toBe(true);
+        expect(db.tables.credential_revocations).toHaveLength(0);
+
+        db.tables.subscriptions[0].status = 'past_due';
+        expect((await verify(body.token)).body).toEqual({
+            valid: false,
+            reason: 'subscription_inactive',
+            status: 'past_due',
+        });
+        expect(app.locals.credentialRevocations.revoked.has(body.credential.jti)).toBe(false);
+        expect(db.tables.credential_revocations).toHaveLength(0);
+
+        db.tables.subscriptions[0].status = 'active';
+        expect((await verify(body.token)).body.valid).toBe(true);
     });
 
     it('persists revocations so other instances honour them', async () => {

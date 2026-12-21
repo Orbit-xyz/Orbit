@@ -10,6 +10,8 @@ const { CREDENTIAL_TYPE, ISSUER, verifyCredentialToken } = require('./credential
 
 const DEFAULT_TTL_SECONDS = 24 * 60 * 60;
 const MAX_TTL_SECONDS = 30 * 24 * 60 * 60;
+// pending_pull is a normal transient state while a scheduled billing pull runs
+const ACTIVE_CREDENTIAL_STATUSES = new Set(['active', 'pending_pull']);
 // Ed25519 PKCS#8 DER prefix; appending a 32-byte seed yields a private key
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 
@@ -171,10 +173,10 @@ async function verifyCredential(supabase, signer, revocations, token, { now = Da
     const { data: sub, error: subError } = await supabase.from('subscriptions').select('id, status')
         .eq('id', record.subscription_id).maybeSingle();
     if (subError) throw subError;
-    if (sub?.status !== 'active') {
-        // Cancelled through a path that didn't revoke eagerly: revoke now
-        await revocations.revoke(supabase, { jti: claims.jti, subscriptionId: record.subscription_id, reason: 'subscription_inactive' });
-        return { valid: false, reason: 'subscription_inactive' };
+    if (!ACTIVE_CREDENTIAL_STATUSES.has(sub?.status)) {
+        // Keep verification strictly read-only: temporary states (e.g. past_due) must
+        // recover automatically, and final cancellation revocations happen in the cancel flow.
+        return { valid: false, reason: 'subscription_inactive', status: sub?.status ?? 'unknown' };
     }
 
     return {
