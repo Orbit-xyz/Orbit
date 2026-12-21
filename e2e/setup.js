@@ -138,7 +138,10 @@ async function runMigrations() {
 
     for (const file of files) {
         const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-        const upSection = sql.split('-- migrate:up')[1]?.split('-- migrate:down')[0];
+        // Older migrations contain only an up script and have no section markers.
+        const upSection = sql.includes('-- migrate:up')
+            ? sql.split('-- migrate:up')[1].split('-- migrate:down')[0]
+            : sql.split('-- migrate:down')[0];
 
         if (upSection) {
             const result = spawnSync('psql', ['-h', DB_HOST, '-p', String(dbPort), '-U', DB_USER, '-d', DB_NAME, '-v', 'ON_ERROR_STOP=1', '-c', upSection], { env: { ...env, PGPASSWORD: DB_PASSWORD }, encoding: 'utf8' });
