@@ -969,14 +969,14 @@ customClasses = {},
       let response = await fetch(`${apiUrl}/subscriptions`, {
         method: "POST",
         headers: { "content-type": "application/json", "Idempotency-Key": context.idempotencyKey },
-        body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: proof }),
+        body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: proof, vault_tx_hash: transaction.hash }),
       });
       if (response.status === 401) {
         const retryProof = await proveWallet({ apiUrl, wallet: activeWallet, address, planId: context.planId, networkPassphrase });
         const retry = await fetch(`${apiUrl}/subscriptions`, {
           method: "POST",
           headers: { "content-type": "application/json", "Idempotency-Key": context.idempotencyKey },
-          body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: retryProof }),
+          body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: retryProof, vault_tx_hash: transaction.hash }),
         });
         if (!retry.ok) throw new Error((await retry.json().catch(() => ({}))).error || "Could not finish the subscription.");
         response = retry;
@@ -1760,6 +1760,8 @@ customClasses = {},
             coupon_code: appliedCoupon?.code,
             referral_code: activeReferralCode || undefined,
             wallet_proof,
+            // The backend checks this vault on-chain before activating the subscription (#498)
+            vault_tx_hash: hashes?.vaultHash || undefined,
           }),
         });
       let response = await recordSubscription(walletProof);
@@ -1795,6 +1797,8 @@ customClasses = {},
       const subscriptionEventPayload = {
         vaultId: subscription.vault_id || subscription.vaultId || subscription.id,
         subscriptionId: subscription.id,
+        // "pending_vault" until the backend has confirmed the vault on-chain (#498)
+        status: subscription.status,
         planId: (planToUse && planToUse.id) || plan.id || planId,
         txHash: hashes.vaultHash,
         metadata: finalMetadata,

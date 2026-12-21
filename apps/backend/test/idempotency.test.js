@@ -1,9 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import { Keypair, StrKey, Account, Networks, TransactionBuilder, xdr, nativeToScVal } from '@stellar/stellar-sdk';
 import app from '../index.js';
-import { makeApiKey, makeWalletProof } from './helpers.js';
+import { makeApiKey, makeWalletProof, stubVerifiedVault } from './helpers.js';
 import { hashRequestBody } from '../idempotency.js';
+
+// Vault verification (#498) is covered in subscription-vault.test.js; here it passes
+let unstubVault;
+beforeAll(() => { unstubVault = stubVerifiedVault(app); });
+afterAll(() => unstubVault());
 
 describe('Idempotency keys and billing locks', () => {
   const validMerchantId = '7f8b9a10-b2c3-4d5e-a6f7-112233445566';

@@ -143,7 +143,8 @@ export default function HostedCheckoutPage({ params }: { params: Promise<{ id: s
       const recordSubscription = (proof: typeof walletProof) => fetch(`${ORBIT_API_URL}/subscriptions`, { method: "POST", headers: { "content-type": "application/json" },
         // The email was collected but never sent, so merchants had no way to reach the
         // subscriber; it now backs the dashboard's balance reminders (#298).
-        body: JSON.stringify({ plan_id: plan.id, customer_wallet_address: address, wallet_proof: proof,
+        // The backend verifies this vault on-chain before activating the subscription (#498)
+        body: JSON.stringify({ plan_id: plan.id, customer_wallet_address: address, wallet_proof: proof, vault_tx_hash: result.vaultHash,
           ...(customerEmail.trim() ? { metadata: { customer_email: customerEmail.trim() } } : {}) }) });
       let response = await recordSubscription(walletProof);
       // The proof can expire during a slow on-chain handshake; the vault already exists, so sign again

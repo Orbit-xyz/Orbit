@@ -590,6 +590,16 @@ ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS promotion_onchain_verified BO
 -- Atomic redemption: coupon is locked for the full transaction, and insertion
 -- and redemption-count increment roll back together on duplicate subscription.
 -- Call through the backend using the Supabase service role only.
+-- #498: on-chain vault behind each subscription
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS vault_tx_hash VARCHAR(64);
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS vault_verified_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS vault_verification_error TEXT;
+-- One vault transaction backs at most one subscription
+CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_vault_tx_hash_idx
+    ON subscriptions (LOWER(vault_tx_hash)) WHERE vault_tx_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS subscriptions_pending_vault_idx
+    ON subscriptions (created_at) WHERE status = 'pending_vault';
+
 CREATE OR REPLACE FUNCTION redeem_coupon_subscription(
     p_plan_id UUID,
     p_customer_wallet_address VARCHAR,
@@ -641,21 +651,20 @@ BEGIN
     IF v_discounted <= 0 OR v_discounted >= v_original THEN
         RAISE EXCEPTION 'Discount is not valid for this plan price' USING ERRCODE = 'P7501';
     END IF;
-    -- No on-chain authorization has been verified at checkout yet. The legacy
-    -- contract uses a fixed vault amount, so never label a coupon checkout as
-    -- an activated discounted subscription without confirming compatible terms.
+    -- #498: the subscription waits in pending_vault until its vault is verified
+    -- on-chain. The redemption is counted by activate_coupon_subscription, so a
+    -- checkout without a vault never uses up a limited coupon.
     INSERT INTO subscriptions (
         plan_id, customer_wallet_address, metadata, next_billing_date, status,
         quoted_rate, coupon_id, promotion_original_amount, promotion_discounted_amount,
         promotion_currency, promotion_duration_months, promotion_expires_at,
         promotion_onchain_verified
     ) VALUES (
-        p_plan_id, p_customer_wallet_address, COALESCE(p_metadata, '{}'::jsonb), NOW(), 'pending_promo',
+        p_plan_id, p_customer_wallet_address, COALESCE(p_metadata, '{}'::jsonb), NOW(), 'pending_vault',
         p_quoted_rate, v_coupon.id, v_original, v_discounted,
         v_currency, v_coupon.duration_months, NOW() + make_interval(months => v_coupon.duration_months),
         FALSE
     ) RETURNING * INTO v_sub;
-    UPDATE coupons SET redemptions_count = redemptions_count + 1 WHERE id = v_coupon.id;
     RETURN v_sub;
 END;
 $$;
@@ -663,6 +672,45 @@ REVOKE ALL ON FUNCTION redeem_coupon_subscription(UUID, VARCHAR, JSONB, VARCHAR,
     FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION redeem_coupon_subscription(UUID, VARCHAR, JSONB, VARCHAR, NUMERIC)
     TO service_role;
+
+-- #498: activates a coupon subscription once its vault is verified on-chain,
+-- counting the coupon redemption in the same transaction. Activating twice is a
+-- no-op that returns activated = false. The redemption limit is enforced here.
+CREATE OR REPLACE FUNCTION activate_coupon_subscription(p_subscription_id UUID)
+RETURNS JSONB
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    v_sub subscriptions%ROWTYPE;
+    v_coupon coupons%ROWTYPE;
+BEGIN
+    SELECT * INTO v_sub FROM subscriptions WHERE id = p_subscription_id FOR UPDATE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF v_sub.status <> 'pending_vault' THEN
+        RETURN jsonb_build_object('activated', FALSE, 'subscription', to_jsonb(v_sub));
+    END IF;
+    IF v_sub.coupon_id IS NOT NULL THEN
+        SELECT * INTO v_coupon FROM coupons WHERE id = v_sub.coupon_id FOR UPDATE;
+        IF FOUND THEN
+            IF v_coupon.max_redemptions IS NOT NULL AND
+               v_coupon.redemptions_count >= v_coupon.max_redemptions THEN
+                RAISE EXCEPTION 'Coupon redemption limit reached' USING ERRCODE = 'P7502';
+            END IF;
+            UPDATE coupons SET redemptions_count = redemptions_count + 1 WHERE id = v_coupon.id;
+        END IF;
+    END IF;
+    -- Coupon terms still need promotion_onchain_verified before discounted billing
+    UPDATE subscriptions
+       SET status = CASE WHEN coupon_id IS NOT NULL THEN 'pending_promo' ELSE 'active' END,
+           vault_verified_at = NOW(),
+           vault_verification_error = NULL
+     WHERE id = p_subscription_id
+     RETURNING * INTO v_sub;
+    RETURN jsonb_build_object('activated', TRUE, 'subscription', to_jsonb(v_sub));
+END;
+$$;
+REVOKE ALL ON FUNCTION activate_coupon_subscription(UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION activate_coupon_subscription(UUID) TO service_role;
 
 -- 101-ledger-checkpoints.sql
 -- Apply once to existing Supabase projects before enabling the indexer.
@@ -875,9 +923,17 @@ CREATE TABLE IF NOT EXISTS payout_distributions (
         CHECK (percentage_basis_points > 0 AND percentage_basis_points <= 10000),
     amount_usdc_units NUMERIC NOT NULL CHECK (amount_usdc_units >= 0),
     status VARCHAR(32) NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'submitted', 'settled', 'failed')),
+        CONSTRAINT payout_distributions_status_check
+        CHECK (status IN ('pending', 'submitted', 'settled', 'failed', 'skipped')),
     split_tx_hash VARCHAR(128),
     error TEXT,
+    -- #495: compare-and-swap retry counter and when the signed hash was stored
+    attempts INTEGER NOT NULL DEFAULT 0,
+    submitted_at TIMESTAMP WITH TIME ZONE,
+    -- #495: correction of amounts stored by the old remainder-to-partner bug
+    original_amount_usdc_units NUMERIC,
+    overpaid_usdc_units NUMERIC,
+    amount_corrected_at TIMESTAMP WITH TIME ZONE,
     settled_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
@@ -889,6 +945,15 @@ CREATE INDEX IF NOT EXISTS payout_distributions_status_idx
     ON payout_distributions (status);
 CREATE INDEX IF NOT EXISTS payout_distributions_primary_tx_idx
     ON payout_distributions (primary_tx_hash);
+CREATE INDEX IF NOT EXISTS payout_distributions_retry_idx
+    ON payout_distributions (status, created_at)
+    WHERE status IN ('pending', 'submitted', 'failed');
+CREATE OR REPLACE VIEW payout_distribution_overpayments AS
+    SELECT id, merchant_id, subscription_id, primary_tx_hash, recipient_wallet,
+           percentage_basis_points, amount_usdc_units, overpaid_usdc_units,
+           split_tx_hash, status, amount_corrected_at
+    FROM payout_distributions
+    WHERE overpaid_usdc_units > 0;
 
 ALTER TABLE merchant_payout_splits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payout_distributions ENABLE ROW LEVEL SECURITY;
@@ -896,6 +961,8 @@ REVOKE ALL ON TABLE merchant_payout_splits FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE payout_distributions FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON merchant_payout_splits TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON payout_distributions TO service_role;
+REVOKE ALL ON payout_distribution_overpayments FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON payout_distribution_overpayments TO service_role;
 
 -- 164-plan-price-indexation.sql
 -- Scheduled plan price indexation (#164): upcoming price changes, advance

@@ -53,6 +53,7 @@ const { registerTransactionExportRoute, confirmedSettlementAmount } = require('.
 const { registerCustomerPortalRoutes } = require('./customer-portal');
 const { compareVaultTerms, missingVaultComparison, reportVaultTermsMismatch } = require('./vault-terms');
 const { fetchVault: fetchVaultState } = require('./reconciliation');
+const { verifySubscriptionVault, checkVaultTerms, createSubscriptionActivator } = require('./subscription-vault');
 const { createNotification: createMerchantNotification } = require('./merchant-notifications');
 const { registerFailureRecoveryRoutes } = require('./failure-recovery');
 const { registerAnalyticsRoutes } = require('./analytics');
@@ -77,6 +78,7 @@ const {
 const {
     createPayoutSplitDispatcher,
     createStellarSplitForwarder,
+    createOnChainRevenueSplitCheck,
     registerPayoutSplitRoutes,
 } = require('./payout-splits');
 const {
@@ -95,7 +97,7 @@ const { registerNotificationTemplateRoutes } = require('./notification-templates
 const { registerBalanceReminderRoutes } = require('./balance-reminders');
 const { registerProofRoutes } = require('./proofs');
 const { registerOrganizationRoutes } = require('./organizations');
-const { registerRpcProxyRoute, createIpWindowLimiter: createRpcIpWindowLimiter } = require('./rpc-proxy');
+const { registerRpcProxyRoute } = require('./rpc-proxy');
 const { SimulationCache, getOrSimulate } = require('./simulation-cache');
 const { registerHealthMetrics, recordPullOutcome, setDbPoolSource } = require('./health-metrics');
 const { registerStorageHealthRoutes } = require('./storage-health');
@@ -341,9 +343,21 @@ const getSplitForwarder = () => {
     return defaultSplitForwarder;
 };
 
+// Merchants that split revenue on-chain (set_revenue_splits) are paid out by the
+// contract itself during the pull, so the off-chain forwarder skips them (#495).
+const getOnChainRevenueSplitCheck = () => {
+    if (app.locals.hasOnChainRevenueSplits !== undefined) return app.locals.hasOnChainRevenueSplits;
+    return createOnChainRevenueSplitCheck({
+        server: getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org'),
+        contractId: process.env.ORBIT_CONTRACT_ID,
+        networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+    });
+};
+
 const getPayoutSplitDispatcher = () => createPayoutSplitDispatcher({
     supabase: getSupabase(),
     forwarder: getSplitForwarder(),
+    hasOnChainRevenueSplits: getOnChainRevenueSplitCheck(),
     getTreasuryWallet: async (merchantId) => {
         const supabase = getSupabase();
         if (!supabase) return null;
@@ -464,6 +478,28 @@ const couponFailureLimit = createFailureLimiter({
 });
 
 registerPlanRoutes(app, { getPrimarySupabase, getReadSupabase, dbManager, authenticateMerchant, verifyRequestSignature });
+// #498: a subscription becomes active only once its on-chain vault is verified.
+// Tests replace the check with app.locals.verifySubscriptionVault.
+const verifyNewSubscriptionVault = (input) => (app.locals.verifySubscriptionVault || verifySubscriptionVault)({
+    server: getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org'),
+    contractId: process.env.ORBIT_CONTRACT_ID,
+    networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+    expectedToken: process.env.USDC_CONTRACT_ID || null,
+    ...input,
+});
+const checkNewSubscriptionTerms = (input) => (app.locals.checkSubscriptionVaultTerms || checkVaultTerms)({
+    expectedToken: process.env.USDC_CONTRACT_ID || null,
+    ...input,
+});
+const subscriptionActivator = createSubscriptionActivator({
+    getSupabase: getPrimarySupabase,
+    verify: verifyNewSubscriptionVault,
+    dispatchWebhookEvent,
+    writeAuditLog,
+    getFetchImpl: () => app.locals.fetchImpl,
+    getEventBus: () => app.locals.paymentEventBus,
+});
+app.locals.subscriptionActivator = subscriptionActivator;
 registerSubscriptionRoutes(app, {
     getSupabase,
     getPrimarySupabase,
@@ -473,6 +509,9 @@ registerSubscriptionRoutes(app, {
     couponFailureLimit,
     // Registered further down; only needed once a request arrives
     getCredentialService: () => credentialService,
+    verifyVault: verifyNewSubscriptionVault,
+    checkTerms: checkNewSubscriptionTerms,
+    subscriptionActivator,
 });
 // Merchant cancellation closes the customer's vault with merchant_cancel_vault (#501)
 registerMerchantCancellationRoutes(app, {
@@ -1833,7 +1872,7 @@ registerGiftPassRoutes(app, getPrimarySupabase, authenticateMerchant, { getSorob
 registerPlanMigrationRoutes(app, getPrimarySupabase, authenticateMerchant, { getSorobanServer, rateLimitStore });
 registerOrganizationRoutes(app, getSupabase, authenticateMerchant);
 registerInvoiceRoutes(app, getSupabase, authenticateMerchant);
-registerRpcProxyRoute(app);
+const rpcProxyRateLimit = registerRpcProxyRoute(app, { store: rateLimitStore });
 registerPrivacyRoutes(app, { getPrimarySupabase, authenticateMerchant });
 registerUsageRoutes(app, { getSupabase, authenticateMerchant, getBuffer: getUsageBuffer });
 registerCohortRoutes(app, getSupabase, authenticateMerchant);
@@ -2117,6 +2156,21 @@ function startServer() {
     app.locals.exchangeRateWorker.start();
     getRpcLagMonitor().start();
 
+    // #498: activate subscriptions whose vault was not final (or RPC was down) at checkout
+    const pendingVaultInterval = setInterval(() => {
+        subscriptionActivator.processPending()
+            .catch((err) => console.error('Pending vault verification failed:', err.message));
+    }, Number(process.env.VAULT_VERIFICATION_INTERVAL_MS) || 60 * 1000);
+    pendingVaultInterval.unref();
+
+    // #495: resend failed and stuck payout split transfers, at most once each
+    const payoutRetryInterval = setInterval(() => {
+        if (!getSupabase() || !getSplitForwarder()) return;
+        getPayoutSplitDispatcher().reconcileDistributions()
+            .catch((err) => console.error('Payout split retry failed:', err.message));
+    }, Number(process.env.PAYOUT_SPLIT_RETRY_INTERVAL_MS) || 5 * 60 * 1000);
+    payoutRetryInterval.unref();
+
     const usageInterval = setInterval(() => {
         const buffer = getUsageBuffer(), supabase = getSupabase();
         if (buffer && supabase) rollupUsage({ buffer, supabase }).catch((err) => console.error('Usage rollup failed:', err));
@@ -2162,7 +2216,7 @@ const sharedSimulationCache = new SimulationCache({
 // cached simulation result for the given transaction XDR (#290). The result
 // is served from the in-process ledger-TTL cache when possible, saving
 // 400-800ms per duplicate pre-flight call.
-app.post('/simulate/quote', createRpcIpWindowLimiter({ limit: Number(process.env.RPC_PROXY_RATE_LIMIT_MAX) || 60 }), async (req, res) => {
+app.post('/simulate/quote', rpcProxyRateLimit, async (req, res) => {
     const { transaction } = req.body || {};
     if (!transaction || typeof transaction !== 'string') {
         return res.status(400).json({ error: 'transaction (base64 XDR) is required' });
@@ -2175,7 +2229,7 @@ app.post('/simulate/quote', createRpcIpWindowLimiter({ limit: Number(process.env
         const cacheKey = `simulateTransaction:${transaction}`;
         const { value, source } = await getOrSimulate(sharedSimulationCache, cacheKey, {
             ledger,
-            simulate: () => proxy.call({ method: 'simulateTransaction', params: [{ transaction }] }),
+            simulate: () => proxy.call({ method: 'simulateTransaction', params: { transaction } }),
         });
         res.json({ ...value, cached: source === 'cache' });
     } catch (err) {

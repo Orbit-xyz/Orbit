@@ -1,8 +1,13 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import { Keypair, TransactionBuilder } from '@stellar/stellar-sdk';
 import app from '../index.js';
-import { signChallenge } from './helpers.js';
+import { signChallenge, stubVerifiedVault } from './helpers.js';
+
+// Vault verification (#498) is covered in subscription-vault.test.js; here it passes
+let unstubVault;
+beforeAll(() => { unstubVault = stubVerifiedVault(app); });
+afterAll(() => unstubVault());
 
 const planId = 'e0b8e99b-5136-4d1d-9351-91a5db4fb056';
 const otherPlanId = '11111111-5136-4d1d-9351-91a5db4fb056';

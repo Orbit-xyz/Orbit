@@ -3,10 +3,15 @@ const { executeIdempotently, sendResult } = require('../idempotency');
 const { getClientIp, getActorAddress, writeAuditLog } = require('../audit');
 const { normalizeCode } = require('../coupons');
 const { isFiatCurrency, quoteUsdcAmount } = require('../oracle');
-const { dispatchWebhookEvent } = require('../webhooks');
 const { generateRecoveryLink } = require('../dunning');
 const { issueChallenge, consumeProof } = require('../wallet-proof');
 const { findOpenSubscription, alreadySubscribedBody } = require('../subscription-eligibility');
+const { PENDING_VAULT_STATUS } = require('../subscription-vault');
+
+const vaultTxUsedBody = Object.freeze({
+    error: 'This vault transaction is already linked to another subscription',
+    code: 'vault_transaction_used',
+});
 const {
     stellarAddressSchema,
     optionalMerchantIdSchema,
@@ -27,6 +32,9 @@ const createSubscriptionSchema = z.object({
     customer_wallet_address: stellarAddressSchema,
     metadata: z.record(z.any()).optional().default({}),
     coupon_code: z.string().trim().min(3).max(32).regex(/^[A-Za-z0-9_-]+$/).optional(),
+    // Hash of the transaction that created the on-chain vault (#498)
+    vault_tx_hash: z.string().trim().regex(/^[a-fA-F0-9]{64}$/, 'vault_tx_hash must be a 64-character hex transaction hash')
+        .transform((hash) => hash.toLowerCase()).optional(),
 });
 
 const subscriptionChallengeSchema = createSubscriptionSchema.pick({ plan_id: true, customer_wallet_address: true }).extend({
@@ -42,6 +50,10 @@ const registerSubscriptionRoutes = (app, {
     subscriptionRateLimit,
     couponFailureLimit,
     getCredentialService,
+    // #498: on-chain vault check and one-time activation (subscription-vault.js)
+    verifyVault,
+    checkTerms,
+    subscriptionActivator,
 }) => {
     // ==========================================
     // ROUTE 3: GET /subscribers (Fetch active subscribers for dashboard)
@@ -125,7 +137,7 @@ const registerSubscriptionRoutes = (app, {
             return res.status(400).json({ error: formatZodError(parseResult.error) });
         }
 
-        const { plan_id, customer_wallet_address, metadata, coupon_code } = parseResult.data;
+        const { plan_id, customer_wallet_address, metadata, coupon_code, vault_tx_hash } = parseResult.data;
         const supabase = getPrimarySupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
         if (!dbManager.isPrimaryHealthy()) {
@@ -175,7 +187,7 @@ const registerSubscriptionRoutes = (app, {
             try {
                 const { data: planData, error: planLookupError } = await supabase
                     .from('plans')
-                    .select('merchant_id, currency, price_amount, usdc_amount')
+                    .select('merchant_id, currency, price_amount, usdc_amount, interval_seconds, merchants(wallet_address)')
                     .eq('id', plan_id);
                 if (planLookupError) throw planLookupError;
                 planRow = Array.isArray(planData) ? planData[0] : planData || null;
@@ -183,11 +195,22 @@ const registerSubscriptionRoutes = (app, {
                 console.error("Error loading plan for subscription:", err.message);
             }
 
+            // #498: one vault transaction backs one subscription
+            if (vault_tx_hash) {
+                const { data: used, error: usedError } = await supabase.from('subscriptions')
+                    .select('id').eq('vault_tx_hash', vault_tx_hash).maybeSingle();
+                if (usedError) throw usedError;
+                if (used) return { status: 409, body: vaultTxUsedBody };
+            }
+
             const insertPayload = {
                 plan_id,
                 customer_wallet_address,
                 next_billing_date: nextBillingDate,
                 metadata: metadata || {},
+                // Never active before the vault is verified on-chain (#498)
+                status: PENDING_VAULT_STATUS,
+                ...(vault_tx_hash ? { vault_tx_hash } : {}),
             };
             // The price this customer signs in the vault; a later plan price change
             // reaches them only once they approve it on-chain (#500)
@@ -213,8 +236,31 @@ const registerSubscriptionRoutes = (app, {
                 }
             }
 
-            // A SQL function locks the coupon and atomically creates the
-            // subscription and increments redemptions_count; no read-then-write race.
+            // #498: check the vault before anything is stored. A vault for another
+            // merchant or with other terms is refused; an RPC outage or a transaction
+            // that is not final yet leaves the subscription pending, not lost.
+            // The terms are compared once the row exists, because a coupon checkout
+            // only knows its discounted price after the coupon is reserved.
+            const verification = await verifyVault({
+                customer: customer_wallet_address,
+                merchantWallet: planRow?.merchants?.wallet_address ?? null,
+                plan: planRow || {},
+                vaultTxHash: vault_tx_hash ?? null,
+                skipTerms: true,
+            });
+            if (verification.state === 'rejected') {
+                return {
+                    status: 422,
+                    body: {
+                        error: verification.message,
+                        code: verification.code,
+                        ...(verification.mismatches ? { mismatches: verification.mismatches } : {}),
+                    },
+                };
+            }
+
+            // A SQL function locks the coupon and atomically creates the subscription
+            // (pending_vault); the redemption is counted when it is activated.
             let data, error;
             if (coupon_code) {
                 const redeemed = await supabase.rpc('redeem_coupon_subscription', {
@@ -226,6 +272,16 @@ const registerSubscriptionRoutes = (app, {
                 });
                 data = Array.isArray(redeemed.data) ? redeemed.data[0] : redeemed.data;
                 error = redeemed.error;
+                if (!error && data?.id && vault_tx_hash) {
+                    const linked = await supabase.from('subscriptions')
+                        .update({ vault_tx_hash }).eq('id', data.id).select().single();
+                    if (linked.error) {
+                        await supabase.from('subscriptions').update({ status: 'cancelled' }).eq('id', data.id);
+                        if (isUniqueViolation(linked.error)) return { status: 409, body: vaultTxUsedBody };
+                        throw linked.error;
+                    }
+                    data = linked.data || { ...data, vault_tx_hash };
+                }
                 if (error?.code === 'P7501') {
                     await couponFailureLimit.recordFailure(req.ip);
                     return { status: 422, body: { error: 'Coupon invalid or incompatible with plan' } };
@@ -238,6 +294,9 @@ const registerSubscriptionRoutes = (app, {
             }
 
             if (isForeignKeyError(error)) return { status: 404, body: { error: "Plan not found" } };
+            if (isUniqueViolation(error) && /vault_tx_hash/.test(`${error.message || ''} ${error.details || ''}`)) {
+                return { status: 409, body: vaultTxUsedBody };
+            }
             // Only an open subscription conflicts (#499); cancelled rows are history
             if (isUniqueViolation(error)) {
                 const open = await findOpenSubscription(supabase, { planId: plan_id, wallet: customer_wallet_address })
@@ -266,28 +325,29 @@ const registerSubscriptionRoutes = (app, {
                 changesAfter: data,
             });
 
-            if (merchantId) {
-                await dispatchWebhookEvent(supabase, {
-                    merchantId,
-                    eventType: 'subscription.created',
-                    payload: {
-                        event: 'subscription.created',
-                        subscription_id: data.id,
-                        customer_wallet_address,
-                        plan_id,
-                        next_billing_date: nextBillingDate,
-                    },
-                    fetchImpl: app.locals.fetchImpl,
-                });
+            // Activation sends subscription.created, counts the coupon and makes the
+            // subscription eligible for credentials, exactly once (#498)
+            if (verification.state === 'verified') {
+                const terms = checkTerms({ vault: verification.vault, plan: planRow || {}, sub: data });
+                if (terms.state === 'rejected') {
+                    // Release the hash: only this customer's own vault was checked
+                    await supabase.from('subscriptions')
+                        .update({ status: 'cancelled', vault_tx_hash: null, vault_verification_error: terms.code })
+                        .eq('id', data.id);
+                    return { status: 422, body: { error: terms.message, code: terms.code, mismatches: terms.mismatches } };
+                }
+                const activation = await subscriptionActivator.activate(supabase, data, merchantId);
+                if (activation.error) return activation.error;
+                return { status: 201, body: { message: "Subscription created", subscription: activation.subscription } };
             }
-
-            if (merchantId) {
-                app.locals.paymentEventBus?.publish('subscriptionCreated', {
-                    merchantId, subscriptionId: data.id,
-                    id: data.id, status: data.status || 'active',
-                }).catch((error) => console.error('Subscription stream publish failed:', error));
-            }
-            return { status: 201, body: { message: "Subscription created", subscription: data } };
+            return {
+                status: 202,
+                body: {
+                    message: "Subscription saved; it becomes active once its vault is confirmed on-chain",
+                    subscription: data,
+                    verification: { state: verification.state, reason: verification.reason },
+                },
+            };
         });
         sendResult(res, result);
     });

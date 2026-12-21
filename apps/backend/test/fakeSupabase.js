@@ -8,7 +8,7 @@ const get = (row, path) => {
     return normalised.split('.').reduce((value, key) => value?.[key], row);
 };
 
-export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
+export function createFakeSupabase(seed = {}, { unique = {}, defaults = {} } = {}) {
     const tables = Object.fromEntries(Object.entries(seed).map(([name, rows]) => [name, rows.map((r) => ({ ...r }))]));
     const rowsOf = (table) => (tables[table] ||= []);
 
@@ -21,6 +21,7 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
         let op = 'select';
         let payload = null;
         let upsertConflict = null;
+        let upsertIgnoreDuplicates = false;
         let limit = null;
         let offset = 0;
 
@@ -31,7 +32,8 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
                 for (const row of payload) {
                     if (violatesUnique(table, row)) return { data: null, error: { code: '23505', message: 'duplicate key value' } };
                 }
-                const inserted = payload.map((row) => ({ ...row }));
+                // `defaults[table]()` stands in for column defaults such as a generated id
+                const inserted = payload.map((row) => ({ ...(defaults[table]?.() ?? {}), ...row }));
                 rows.push(...inserted);
                 return { data: inserted, error: null };
             }
@@ -39,6 +41,8 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
                 const out = [];
                 for (const row of payload) {
                     const existing = rows.find((r) => upsertConflict.every((c) => r[c] === row[c]));
+                    // ON CONFLICT DO NOTHING: PostgREST returns only the inserted rows
+                    if (existing && upsertIgnoreDuplicates) continue;
                     if (existing) Object.assign(existing, row);
                     else rows.push({ ...row });
                     out.push(existing || rows[rows.length - 1]);
@@ -73,8 +77,9 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
         const builder = {
             select: () => builder,
             insert: (rows) => { op = 'insert'; payload = [].concat(rows); return builder; },
-            upsert: (rows, { onConflict = 'id' } = {}) => {
+            upsert: (rows, { onConflict = 'id', ignoreDuplicates = false } = {}) => {
                 op = 'upsert'; payload = [].concat(rows); upsertConflict = onConflict.split(',').map((c) => c.trim());
+                upsertIgnoreDuplicates = ignoreDuplicates;
                 return builder;
             },
             update: (patch) => { op = 'update'; payload = patch; return builder; },
@@ -83,6 +88,8 @@ export function createFakeSupabase(seed = {}, { unique = {} } = {}) {
             neq: (path, value) => { filters.push((row) => get(row, path) !== value); return builder; },
             gte: (path, value) => { filters.push((row) => get(row, path) >= value); return builder; },
             lte: (path, value) => { filters.push((row) => get(row, path) <= value); return builder; },
+            gt: (path, value) => { filters.push((row) => get(row, path) > value); return builder; },
+            lt: (path, value) => { filters.push((row) => get(row, path) < value); return builder; },
             in: (path, values) => { filters.push((row) => values.includes(get(row, path))); return builder; },
             is: (path, value) => { filters.push((row) => (get(row, path) ?? null) === value); return builder; },
             order: (path, { ascending = true } = {}) => { sorts.push({ path, ascending }); return builder; },

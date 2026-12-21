@@ -10,6 +10,7 @@
     "inspect-contract": "node scripts/inspect-contract.js",
     "generate:contract-sdk": "node scripts/generate-contract-sdk.js",
     "reconcile": "node reconciliation.js",
+    "audit:subscription-vaults": "node scripts/audit-subscription-vaults.js",
     "db:restore-from-ledger": "node scripts/restore-from-ledger.js",
     "migrate:up": "node scripts/migrate.js up",
     "migrate:down": "node scripts/migrate.js down",

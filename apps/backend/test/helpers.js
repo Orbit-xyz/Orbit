@@ -53,3 +53,14 @@ export const makeWalletProof = async (keypair, planId) => {
   const challenge = await issueChallenge(supabase, { wallet: keypair.publicKey(), planId });
   return { proof: signChallenge(keypair, challenge), row };
 };
+
+// Treats every new subscription's on-chain vault as verified (#498), for tests
+// about other parts of POST /subscriptions. Returns a function that undoes it.
+export const stubVerifiedVault = (app) => {
+  app.locals.verifySubscriptionVault = async () => ({ state: 'verified', vault: { amountPerInterval: '1', intervalSeconds: 1, token: null } });
+  app.locals.checkSubscriptionVaultTerms = () => ({ state: 'verified', comparison: { ok: true } });
+  return () => {
+    delete app.locals.verifySubscriptionVault;
+    delete app.locals.checkSubscriptionVaultTerms;
+  };
+};

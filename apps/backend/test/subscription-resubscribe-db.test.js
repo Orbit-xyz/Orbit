@@ -61,7 +61,11 @@ describe('one open subscription per plan and wallet (#499)', () => {
 
     const { rows } = await redeem();
 
-    expect(rows[0].status).toBe('pending_promo');
+    // #498: reserved until the vault is verified; the redemption counts on activation
+    expect(rows[0].status).toBe('pending_vault');
+    expect((await db.query('SELECT redemptions_count FROM coupons')).rows[0].redemptions_count).toBe(0);
+    const activated = (await db.query('SELECT activate_coupon_subscription($1) AS r', [rows[0].id])).rows[0].r;
+    expect(activated).toMatchObject({ activated: true, subscription: { status: 'pending_promo' } });
     expect((await db.query('SELECT redemptions_count FROM coupons')).rows[0].redemptions_count).toBe(1);
   });
 
