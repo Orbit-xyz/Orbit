@@ -163,7 +163,15 @@ function registerGiftPassRoutes(app, getSupabase, authenticateMerchant, options 
             p_code_hash: codeHash(input.code), p_wallet: input.wallet_address,
         }));
         if (!claimed) throw httpError(409, 'This pass was already claimed, revoked, or expired', 'claim_conflict');
-        res.json({ pass: publicPass({ ...claimed, plan_name: pass.plan_name }) });
+        res.json({
+            pass: publicPass({ ...claimed, plan_name: pass.plan_name }),
+            entitlement: claimed.subscription_id ? {
+                subscription_id: claimed.subscription_id,
+                starts_at: claimed.starts_at || null,
+                prepaid_until: claimed.prepaid_until || claimed.next_billing_date || null,
+                payment_tx_hash: claimed.gift_payment_tx_hash || null,
+            } : null,
+        });
     }));
 
     app.post('/gift-passes/revoke', authenticateMerchant, route(async (db, req, res) => {

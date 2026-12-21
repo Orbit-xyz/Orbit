@@ -23,7 +23,7 @@ describe('atomic gift issuance, claims and plan migrations (#465 #466)', () => {
     [merchant, legacy, wallet, 'c'.repeat(64)])).rows[0].id;
   const issue = async (id, tx, code) => (await db.query(
     'SELECT confirm_paid_gift_batch($1,$2,$3,$4::jsonb) AS issued', [merchant, id, tx, JSON.stringify([code])])).rows[0].issued;
-  const claim = async (hash) => (await db.query('SELECT claim_paid_gift_pass($1,$2) AS pass', [hash, wallet])).rows[0].pass;
+  const claim = async (hash, recipient = wallet) => (await db.query('SELECT claim_paid_gift_pass($1,$2) AS pass', [hash, recipient])).rows[0].pass;
   const campaign = async (from = legacy, to = target, owner = merchant) => (await db.query(
     "SELECT create_plan_migration($1,$2,$3,10,NOW()+INTERVAL '30 days','CORBIT','CTOKEN','Test SDF Network ; September 2015') AS id", [owner, from, to])).rows[0].id;
 
@@ -47,6 +47,31 @@ describe('atomic gift issuance, claims and plan migrations (#465 #466)', () => {
     expect(await claim(hash)).toBeNull();
     await db.query("UPDATE gift_pass_codes SET state='revoked',expires_at=NOW()+INTERVAL '1 day' WHERE code_hash=$1", [hash]);
     expect(await claim(hash)).toBeNull();
+  });
+  it('creates an auditable prepaid entitlement and moves the subscription billing date', async () => {
+    const id = await batch(); const hash = 'e'.repeat(64);
+    const before = new Date();
+    await issue(id, 'f'.repeat(64), hash);
+    const claimed = await claim(hash);
+    expect(claimed.subscription_id).toBe(subscription);
+    expect(new Date(claimed.prepaid_until).getTime()).toBeGreaterThan(before.getTime() + 89 * 86400000);
+    const sub = (await db.query('SELECT status, next_billing_date FROM subscriptions WHERE id=$1', [subscription])).rows[0];
+    expect(sub.status).toBe('active');
+    expect(new Date(sub.next_billing_date).toISOString()).toBe(new Date(claimed.prepaid_until).toISOString());
+    const entitlement = (await db.query('SELECT months, amount, payment_tx_hash, subscription_id FROM gift_pass_entitlements WHERE gift_pass_code_id=(SELECT id FROM gift_pass_codes WHERE code_hash=$1)', [hash])).rows[0];
+    expect(entitlement).toMatchObject({ months: 3, amount: '30.00000000', payment_tx_hash: 'f'.repeat(64), subscription_id: subscription });
+  });
+  it('creates a prepaid subscription for a recipient without an existing subscription', async () => {
+    const recipient = 'G' + 'B'.repeat(55);
+    const id = await batch(); const hash = '8'.repeat(64);
+    await issue(id, '9'.repeat(64), hash);
+    const claimed = await claim(hash, recipient);
+    expect(claimed.subscription_id).toBeTruthy();
+    expect(new Date(claimed.prepaid_until).getTime()).toBeGreaterThan(Date.now() + 89 * 86400000);
+    const sub = (await db.query('SELECT plan_id, customer_wallet_address, status, next_billing_date FROM subscriptions WHERE id=$1', [claimed.subscription_id])).rows[0];
+    expect(sub).toMatchObject({ plan_id: legacy, customer_wallet_address: recipient, status: 'active' });
+    expect(new Date(sub.next_billing_date).toISOString()).toBe(new Date(claimed.prepaid_until).toISOString());
+    expect((await db.query('SELECT count(*)::int AS n FROM gift_pass_entitlements WHERE subscription_id=$1', [claimed.subscription_id])).rows[0].n).toBe(1);
   });
   it('rolls back issuance entirely when one generated hash is invalid', async () => {
     const id = await batch();
