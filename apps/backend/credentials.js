@@ -10,6 +10,8 @@ const { CREDENTIAL_TYPE, ISSUER, verifyCredentialToken } = require('./credential
 
 const DEFAULT_TTL_SECONDS = 24 * 60 * 60;
 const MAX_TTL_SECONDS = 30 * 24 * 60 * 60;
+// pending_pull is the normal state while a billing run settles
+const VERIFIABLE_STATUSES = new Set(['active', 'pending_pull']);
 // Ed25519 PKCS#8 DER prefix; appending a 32-byte seed yields a private key
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 
@@ -154,7 +156,12 @@ async function issueCredential(supabase, signer, { merchantId, subscriptionId, t
 
 /**
  * Full verification: authentic signature and unexpired (offline checks), not
- * revoked, and the underlying subscription is still active right now.
+ * revoked, and the underlying subscription is in good standing right now
+ * (active, or pending_pull).
+ *
+ * Read-only: this backs a public route, and a subscription that is not in good
+ * standing may recover (past_due ends when the customer tops up). Permanent
+ * revocation is left to the cancellation and merchant revoke flows.
  */
 async function verifyCredential(supabase, signer, revocations, token, { now = Date.now() } = {}) {
     const offline = verifyCredentialToken(token, { publicKey: signer.publicKey, now });
@@ -171,10 +178,8 @@ async function verifyCredential(supabase, signer, revocations, token, { now = Da
     const { data: sub, error: subError } = await supabase.from('subscriptions').select('id, status')
         .eq('id', record.subscription_id).maybeSingle();
     if (subError) throw subError;
-    if (sub?.status !== 'active') {
-        // Cancelled through a path that didn't revoke eagerly: revoke now
-        await revocations.revoke(supabase, { jti: claims.jti, subscriptionId: record.subscription_id, reason: 'subscription_inactive' });
-        return { valid: false, reason: 'subscription_inactive' };
+    if (!VERIFIABLE_STATUSES.has(sub?.status)) {
+        return { valid: false, reason: 'subscription_inactive', subscription_status: sub?.status ?? null };
     }
 
     return {
