@@ -2,8 +2,13 @@ const { spawnSync, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { randomUUID } = require('crypto');
 
-const TEMP_DIR = path.join(os.tmpdir(), 'orbit-e2e-test');
+const RUN_ID = randomUUID();
+const TEMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-e2e-'));
+const STELLAR_CONTAINER = `orbit-e2e-stellar-${RUN_ID}`;
+const POSTGRES_CONTAINER = `orbit-e2e-postgres-${RUN_ID}`;
+const ownedContainers = new Set();
 const STELLAR_DOCKER_IMAGE = 'stellar/quickstart:latest';
 const DB_NAME = 'orbit_e2e_test';
 const DB_USER = 'postgres';
@@ -24,21 +29,17 @@ async function startStellarQuickstart() {
         const container = spawn('docker', [
             'run',
             '-d',
-            '--name', 'orbit-stellar-quickstart',
+            '--name', STELLAR_CONTAINER,
             '-p', '8000:8000',
-            '-p', '11626:11626',
-            '-p', '21626:21626',
-            '-e', 'NETWORK_VARIANT=test',
-            '-e', 'RPC_HOST=0.0.0.0',
             STELLAR_DOCKER_IMAGE,
             '--local',
-            '--enable-soroban-rpc',
         ]);
 
         container.on('close', (code) => {
             if (code !== 0) {
                 reject(new Error(`Failed to start Stellar container: ${code}`));
             } else {
+                ownedContainers.add(STELLAR_CONTAINER);
                 resolve();
             }
         });
@@ -54,7 +55,7 @@ async function startPostgres() {
         const container = spawn('docker', [
             'run',
             '-d',
-            '--name', 'orbit-postgres-test',
+            '--name', POSTGRES_CONTAINER,
             '-p', `${DB_PORT}:5432`,
             '-e', `POSTGRES_PASSWORD=${DB_PASSWORD}`,
             '-e', `POSTGRES_USER=${DB_USER}`,
@@ -65,6 +66,7 @@ async function startPostgres() {
             if (code !== 0) {
                 reject(new Error(`Failed to start Postgres container: ${code}`));
             } else {
+                ownedContainers.add(POSTGRES_CONTAINER);
                 resolve();
             }
         });
@@ -138,8 +140,11 @@ async function runMigrations() {
 async function cleanup() {
     console.log('Cleaning up containers...');
 
-    spawnSync('docker', ['rm', '-f', 'orbit-stellar-quickstart']);
-    spawnSync('docker', ['rm', '-f', 'orbit-postgres-test']);
+    for (const name of ownedContainers) {
+        const result = spawnSync('docker', ['rm', '-f', name], { encoding: 'utf8' });
+        if (result.error || result.status !== 0) console.error(`Could not remove E2E container ${name}: ${result.stderr || result.error}`);
+        else ownedContainers.delete(name);
+    }
 
     if (fs.existsSync(TEMP_DIR)) {
         fs.rmSync(TEMP_DIR, { recursive: true });
@@ -156,7 +161,7 @@ async function setup() {
         let rpcReady = false;
         for (let i = 0; i < 90; i++) {
             try {
-                const response = await fetch('http://localhost:21626', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }) });
+                const response = await fetch('http://localhost:8000/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }) });
                 const body = await response.json();
                 if (response.ok && body.result?.status === 'healthy') { rpcReady = true; break; }
             } catch (_) { /* service is still starting */ }
@@ -167,7 +172,7 @@ async function setup() {
         console.log('E2E test environment ready!');
         console.log(`Database: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}`);
         console.log(`Horizon: http://localhost:8000`);
-        console.log(`RPC: http://localhost:21626`);
+        console.log(`RPC: http://localhost:8000/rpc`);
 
         return {
             database: {
@@ -179,7 +184,7 @@ async function setup() {
             },
             stellar: {
                 horizonUrl: 'http://localhost:8000',
-                rpcUrl: 'http://localhost:21626',
+                rpcUrl: 'http://localhost:8000/rpc',
             },
         };
     } catch (error) {
