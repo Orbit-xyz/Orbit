@@ -1,3 +1,6 @@
+import { FeeBumpTransaction, TransactionBuilder } from "@stellar/stellar-sdk";
+import { getWalletAdapter, type WalletProvider } from "@/lib/wallet-adapters";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 import {
   SubscriberRecord,
   SubscriptionPlan,
@@ -919,11 +922,20 @@ export interface SubmitChurnSurveyInput {
   retention_accepted?: boolean;
 }
 
-export async function submitChurnSurvey(input: SubmitChurnSurveyInput): Promise<ApiChurnSurveyResponse> {
+export async function submitChurnSurvey(input: SubmitChurnSurveyInput, provider: WalletProvider = "freighter"): Promise<ApiChurnSurveyResponse> {
+  const challengeResponse = await fetch(new URL("/api/churn-survey/challenge", ORBIT_API_URL), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ merchant_id: input.merchant_id, subscriber_wallet: input.subscriber_wallet, plan_id: input.plan_id }),
+  });
+  const challenge = await handleResponse<{ challenge_id: string; transaction: string; network_passphrase: string }>(challengeResponse, "Could not start wallet verification");
+  if (challenge.network_passphrase !== STELLAR_NETWORK_PASSPHRASE) throw new Error("Unexpected wallet verification network");
+  const tx = TransactionBuilder.fromXDR(challenge.transaction, challenge.network_passphrase);
+  if (tx instanceof FeeBumpTransaction || tx.source !== input.subscriber_wallet || tx.sequence !== "0" || tx.operations.length !== 1 || tx.operations[0].type !== "manageData" || tx.operations[0].name !== `orbit subscribe churn:${input.merchant_id.toLowerCase()}`) throw new Error("Unexpected wallet verification request");
+  const signed_transaction = await getWalletAdapter(provider).signTransaction(challenge.transaction, { address: input.subscriber_wallet, networkPassphrase: challenge.network_passphrase });
   const res = await fetch(new URL("/churn-surveys", ORBIT_API_URL).toString(), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
+    body: JSON.stringify({ ...input, wallet_proof: { challenge_id: challenge.challenge_id, signed_transaction } }),
   });
   const data = await handleResponse<{ response: ApiChurnSurveyResponse }>(
     res,

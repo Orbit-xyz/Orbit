@@ -39,7 +39,7 @@ async function startStellarQuickstart() {
             if (code !== 0) {
                 reject(new Error(`Failed to start Stellar container: ${code}`));
             } else {
-                setTimeout(() => resolve(), 3000);
+                resolve();
             }
         });
 
@@ -65,7 +65,7 @@ async function startPostgres() {
             if (code !== 0) {
                 reject(new Error(`Failed to start Postgres container: ${code}`));
             } else {
-                setTimeout(() => resolve(), 3000);
+                resolve();
             }
         });
 
@@ -107,12 +107,8 @@ async function createDatabase() {
     }
 
     // Create database
-    spawnSync('psql', [
-        '-h', DB_HOST,
-        '-U', DB_USER,
-        '-tc',
-        `CREATE DATABASE ${DB_NAME};`,
-    ], { env });
+    const result = spawnSync('psql', ['-h', DB_HOST, '-U', DB_USER, '-v', 'ON_ERROR_STOP=1', '-c', `CREATE DATABASE ${DB_NAME};`], { env, encoding: 'utf8' });
+    if (result.error || result.status !== 0) throw new Error(`Database creation failed: ${result.stderr || result.error}`);
 }
 
 async function runMigrations() {
@@ -133,12 +129,8 @@ async function runMigrations() {
         const upSection = sql.split('-- migrate:up')[1]?.split('-- migrate:down')[0];
 
         if (upSection) {
-            spawnSync('psql', [
-                '-h', DB_HOST,
-                '-U', DB_USER,
-                '-d', DB_NAME,
-                '-c', upSection,
-            ], { env, stdio: 'pipe' });
+            const result = spawnSync('psql', ['-h', DB_HOST, '-U', DB_USER, '-d', DB_NAME, '-v', 'ON_ERROR_STOP=1', '-c', upSection], { env: { ...env, PGPASSWORD: DB_PASSWORD }, encoding: 'utf8' });
+            if (result.error || result.status !== 0) throw new Error(`Migration ${file} failed: ${result.stderr || result.error}`);
         }
     }
 }
@@ -161,6 +153,16 @@ async function setup() {
         await createDatabase();
         await runMigrations();
         await startStellarQuickstart();
+        let rpcReady = false;
+        for (let i = 0; i < 90; i++) {
+            try {
+                const response = await fetch('http://localhost:21626', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }) });
+                const body = await response.json();
+                if (response.ok && body.result?.status === 'healthy') { rpcReady = true; break; }
+            } catch (_) { /* service is still starting */ }
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+        if (!rpcReady) throw new Error('Stellar RPC did not become ready');
 
         console.log('E2E test environment ready!');
         console.log(`Database: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}`);

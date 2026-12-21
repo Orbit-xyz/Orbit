@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import app from '../index.js';
 import { makeApiKey, withApiKeyRow } from './helpers.js';
+import { createRequire } from 'node:module';
+const walletProof = createRequire(import.meta.url)('../wallet-proof.js');
 
 // These go through index.js, so they catch the way the routes are registered (#529).
 describe('merchant notification and churn survey routes (#529)', () => {
@@ -123,7 +125,7 @@ describe('merchant notification and churn survey routes (#529)', () => {
       expect(tables.churn_survey_responses.eq).not.toHaveBeenCalledWith('merchant_id', otherMerchantId);
     });
 
-    it('accepts a public survey only from a subscriber of that merchant', async () => {
+    it('requires wallet proof and membership for a public survey', async () => {
       const body = { merchant_id: merchantId, subscriber_wallet: wallet, plan_id: planId, reason: 'price' };
 
       tables.subscriptions = query({ data: [], error: null });
@@ -133,11 +135,25 @@ describe('merchant notification and churn survey routes (#529)', () => {
       expect(tables.churn_survey_responses.insert).not.toHaveBeenCalled();
 
       tables.subscriptions = query({ data: [{ id: 's1' }], error: null });
-      const accepted = await request(app).post('/api/churn-survey/submit').send(body);
-      expect(accepted.status).toBe(200);
-      expect(accepted.body).toEqual({ success: true, id: 'r1' });
+      const missing = await request(app).post('/api/churn-survey/submit').send(body);
+      expect(missing.status).toBe(401);
+      expect(tables.churn_survey_responses.insert).not.toHaveBeenCalled();
+      const consume = vi.spyOn(walletProof, 'consumeProof').mockResolvedValueOnce(true);
+      const accepted = await request(app).post('/api/churn-survey/submit').send({ ...body, wallet_proof: { challenge_id: 'proof', signed_transaction: 'signed' } });
+      expect(accepted.status).toBe(201);
+      expect(accepted.body.response.id).toBe('r1');
+      expect(consume).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ wallet, planId: `churn:${merchantId}` }));
+      consume.mockRestore();
       expect(tables.subscriptions.eq).toHaveBeenCalledWith('plans.merchant_id', merchantId);
       expect(tables.subscriptions.eq).toHaveBeenCalledWith('plan_id', planId);
+    });
+
+    it('escapes spreadsheet formulas in CSV comments', async () => {
+      tables.churn_survey_responses = query({ data: [{ id: '1', subscriber_wallet: wallet, reason: 'price', comment: '  =HYPERLINK("bad")', retention_accepted: false, created_at: '2026-01-01T00:00:00Z' }], error: null });
+      const res = await request(app).get('/api/churn-survey/export').set('Authorization', apiKey.header);
+      expect(res.status).toBe(200);
+      expect(res.text).toContain("'  =HYPERLINK");
+      expect(tables.churn_survey_responses.eq).toHaveBeenCalledWith('merchant_id', merchantId);
     });
 
     it('rate limits public survey submissions', async () => {

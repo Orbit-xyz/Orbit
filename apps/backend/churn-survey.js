@@ -1,13 +1,15 @@
 const { z } = require('zod');
 const { Parser } = require('json2csv');
 const { createRateLimiter } = require('./rateLimit');
+const { StrKey } = require('@stellar/stellar-sdk');
+const walletProof = require('./wallet-proof');
 
 const ChurnSurveyResponseSchema = z.object({
     merchant_id: z.string().uuid(),
     subscriber_wallet: z.string(),
-    plan_id: z.string().uuid().optional(),
+    plan_id: z.string().uuid().nullable().optional(),
     reason: z.string().min(1).max(255),
-    comment: z.string().max(5000).optional(),
+    comment: z.string().max(5000).nullable().optional(),
     retention_accepted: z.boolean().optional(),
 });
 
@@ -132,7 +134,10 @@ async function exportChurnSurveyData(db, {
     const parser = new Parser({ fields });
 
     try {
-        return parser.parse(data);
+        const safe = data.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key,
+            typeof value === 'string' && /^[\s\u0000-\u001f]*[=+@\-\t\r]/.test(value) ? "'" + value : value,
+        ])));
+        return parser.parse(safe);
     } catch (error) {
         throw new Error(`CSV export failed: ${error.message}`);
     }
@@ -185,35 +190,28 @@ function registerChurnSurveyRoutes(app, getSupabase, authenticateMerchant) {
     };
     const dateOrNull = (value) => (value ? new Date(value).toISOString() : null);
 
-    // Submit churn survey response (public endpoint for subscribers)
-    app.post('/api/churn-survey/submit', submitLimit, handle(async (db, req, res) => {
-        const { merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted } = req.body || {};
+    // Scope the one-use challenge to this merchant and subscriber wallet.
+    app.post('/api/churn-survey/challenge', submitLimit, handle(async (db, req, res) => {
+        const { merchant_id, subscriber_wallet, plan_id } = req.body || {};
+        const parsed = z.object({ merchant_id: z.string().uuid(), subscriber_wallet: z.string().refine(StrKey.isValidEd25519PublicKey), plan_id: z.string().uuid().nullable().optional() }).safeParse({ merchant_id, subscriber_wallet, plan_id });
+        if (!parsed.success) return res.status(400).json({ error: 'Invalid merchant, subscriber or plan' });
+        if (!await subscriberBelongsToMerchant(db, { merchantId: merchant_id, subscriberWallet: subscriber_wallet, planId: plan_id })) return res.status(403).json({ error: 'Subscriber does not belong to this merchant or plan' });
+        res.json(await walletProof.issueChallenge(db, { wallet: subscriber_wallet, planId: `churn:${merchant_id}` }));
+    }));
 
-        ChurnSurveyResponseSchema.parse({
-            merchant_id,
-            subscriber_wallet,
-            plan_id,
-            reason,
-            comment,
-            retention_accepted,
-        });
-
-        if (!await subscriberBelongsToMerchant(db, {
-            merchantId: merchant_id, subscriberWallet: subscriber_wallet, planId: plan_id,
-        })) {
-            return res.status(403).json({ error: 'Subscriber does not belong to this merchant or plan' });
-        }
-
-        const response = await submitChurnSurveyResponse(db, {
-            merchantId: merchant_id,
-            subscriberWallet: subscriber_wallet,
-            planId: plan_id,
-            reason,
-            comment,
-            retentionAccepted: retention_accepted,
-        });
-
-        res.json({ success: true, id: response.id });
+    const submit = handle(async (db, req, res) => {
+        const { merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted, wallet_proof } = req.body || {};
+        ChurnSurveyResponseSchema.parse({ merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted });
+        if (!StrKey.isValidEd25519PublicKey(subscriber_wallet)) return res.status(400).json({ error: 'Invalid subscriber wallet' });
+        if (!await subscriberBelongsToMerchant(db, { merchantId: merchant_id, subscriberWallet: subscriber_wallet, planId: plan_id })) return res.status(403).json({ error: 'Subscriber does not belong to this merchant or plan' });
+        if (!await walletProof.consumeProof(db, { wallet: subscriber_wallet, planId: `churn:${merchant_id}`, proof: wallet_proof })) return res.status(401).json({ error: 'A fresh proof of wallet ownership is required' });
+        const response = await submitChurnSurveyResponse(db, { merchantId: merchant_id, subscriberWallet: subscriber_wallet, planId: plan_id, reason, comment, retentionAccepted: retention_accepted });
+        res.status(201).json({ response });
+    });
+    app.post('/api/churn-survey/submit', submitLimit, submit);
+    app.post('/churn-surveys', submitLimit, submit);
+    app.get('/churn-surveys', authenticateMerchant, handle(async (db, req, res) => {
+        res.json({ responses: await getChurnSurveyRawData(db, { merchantId: req.merchant.id }) });
     }));
 
     // Get survey aggregates (merchant endpoint)

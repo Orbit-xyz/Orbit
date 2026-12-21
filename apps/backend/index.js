@@ -2325,62 +2325,6 @@ app.delete('/payroll/contacts/:id', authenticateMerchant, async (req, res) => {
 });
 
 // ==========================================
-// CHURN SURVEY RESPONSES (#402)
-// ==========================================
-const createChurnSurveySchema = z.object({
-    merchant_id: z.string().uuid('merchant_id must be a valid UUID'),
-    subscriber_wallet: z.string().trim().min(1, 'subscriber_wallet is required').max(255),
-    plan_id: z.string().uuid().nullable().optional(),
-    reason: z.string().trim().min(1, 'reason is required').max(255),
-    comment: z.string().trim().max(2000).nullable().optional(),
-    retention_accepted: z.boolean().optional().default(false),
-});
-
-app.post('/churn-surveys', async (req, res) => {
-    const parseResult = createChurnSurveySchema.safeParse(req.body);
-    if (!parseResult.success) {
-        return res.status(400).json({ error: formatZodError(parseResult.error) });
-    }
-    const { merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted } = parseResult.data;
-    try {
-        const supabase = getPrimarySupabase();
-        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
-        const { data, error } = await supabase
-            .from('churn_survey_responses')
-            .insert([{
-                merchant_id,
-                subscriber_wallet,
-                plan_id: plan_id ?? null,
-                reason,
-                comment: comment ?? null,
-                retention_accepted,
-            }])
-            .select()
-            .single();
-        if (error) throw error;
-        res.status(201).json({ response: data });
-    } catch (err) {
-        sendServerError(res, err);
-    }
-});
-
-app.get('/churn-surveys', authenticateMerchant, async (req, res) => {
-    try {
-        const supabase = getReadSupabase();
-        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
-        const { data, error } = await supabase
-            .from('churn_survey_responses')
-            .select('id, merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted, created_at')
-            .eq('merchant_id', req.merchant.id)
-            .order('created_at', { ascending: false });
-        if (error) throw error;
-        res.status(200).json({ responses: data || [] });
-    } catch (err) {
-        sendServerError(res, err);
-    }
-});
-
-// ==========================================
 // ROUTE: POST /subscriptions/:id/apply-retention-coupon (#510)
 // ==========================================
 // Called by a subscriber (via their authenticated session) when they accept a
@@ -2502,15 +2446,7 @@ app.post('/subscriptions/:id/apply-retention-coupon', async (req, res) => {
             .eq('id', subscriptionId);
         if (updateError) throw updateError;
 
-        // Record the churn survey row.
-        await supabase.from('churn_survey_responses').insert([{
-            merchant_id: merchant.id,
-            subscriber_wallet: customer_wallet_address,
-            plan_id: sub.plan_id,
-            reason: churn_reason || 'retention_offer_accepted',
-            comment: churn_comment ?? null,
-            retention_accepted: true,
-        }]);
+        // Survey responses require independent subscriber wallet proof.
 
         return res.status(200).json({
             applied: true,

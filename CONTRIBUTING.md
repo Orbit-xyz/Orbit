@@ -105,23 +105,17 @@ npm run test:e2e
 npm run test:e2e -- --verbose
 ```
 
-The test suite will:
-1. Start a Stellar quickstart container with local network
-2. Start a Postgres database
-3. Run all migrations
-4. Execute end-to-end tests covering:
-   - Create subscription plan
-   - Subscribe to plan (create vault)
-   - First payment pull
-   - Renewal pull (recurring)
-   - Pause/resume subscription
-   - Cancel subscription
-   - Failed pull and dunning workflow
-   - Webhook delivery and signing
-   - Payroll batch disbursement
-   - Gift passes with payment
+The current harness provisions PostgreSQL and Stellar Quickstart, then runs an
+infrastructure smoke check by default. It is not yet an end-to-end test of the
+API, contracts, workers, or webhooks. The older opt-in suite writes expected
+results directly to database tables and must not be treated as behavioral
+coverage. A full end-to-end run still needs PostgREST/Supabase, contract and
+token deployment, and a real worker/signing service.
 
-All containers are automatically cleaned up after tests complete.
+Startup now fails on database migration errors and waits for the Stellar RPC
+health endpoint rather than relying on a fixed startup delay. The existing
+migration sequence requires a compatible baseline schema; a fresh PostgreSQL
+container alone is not sufficient.
 
 #### CI/CD
 

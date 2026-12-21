@@ -14,5 +14,10 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "^17.5.0",
+    "@supabase/supabase-js": "^2.120.1",
+    "pg": "^8.23.1"
   }
 }

@@ -157,6 +157,10 @@ describe('privacy', () => {
         },
       ],
       compliance_deletion_certificates: [],
+      churn_survey_responses: [
+        { merchant_id: merchantId, subscriber_wallet: wallet, comment: 'private' },
+        { merchant_id: 'other-merchant', subscriber_wallet: wallet, comment: 'other' },
+      ],
     });
 
     await getOrCreateUserDek(supabase, merchantId, wallet);
@@ -168,6 +172,7 @@ describe('privacy', () => {
       reason: 'User GDPR request',
     });
 
+    expect(supabase.tables.churn_survey_responses).toEqual([{ merchant_id: 'other-merchant', subscriber_wallet: wallet, comment: 'other' }]);
     expect(first.idempotent).toBe(false);
     expect(first.certificate.subject_hash).toBe(computeSubjectHash(merchantId, wallet));
     expect(first.certificate.pseudonym).toBe(computePseudonym(merchantId, wallet));
