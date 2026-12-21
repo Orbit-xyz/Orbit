@@ -109,10 +109,13 @@ The current harness provisions PostgreSQL and Stellar Quickstart, then runs an
 infrastructure smoke check by default. It is not yet an end-to-end test of the
 API, contracts, workers, or webhooks. The older opt-in suite writes expected
 results directly to database tables and must not be treated as behavioral
-coverage. A full end-to-end run still needs PostgREST/Supabase, contract and
-token deployment, and a real worker/signing service.
+coverage. It requires `E2E_SUPABASE_URL` (an HTTP endpoint) and
+`E2E_SUPABASE_SERVICE_ROLE_KEY`; do not point it at a database containing real
+data. A full end-to-end run still needs PostgREST/Supabase, contract and token
+deployment, and a real worker/signing service.
 
-Startup now fails on database migration errors and waits for the Stellar RPC
+Startup now uses unique containers and loopback-only dynamically allocated
+ports. It fails on database migration errors and waits for the Stellar RPC
 health endpoint rather than relying on a fixed startup delay. The existing
 migration sequence requires a compatible baseline schema; a fresh PostgreSQL
 container alone is not sufficient.

@@ -14,7 +14,15 @@ const DB_NAME = 'orbit_e2e_test';
 const DB_USER = 'postgres';
 const DB_PASSWORD = 'postgres';
 const DB_HOST = 'localhost';
-const DB_PORT = 5432;
+let dbPort;
+let stellarPort;
+
+function publishedPort(container, containerPort) {
+    const result = spawnSync('docker', ['port', container, `${containerPort}/tcp`], { encoding: 'utf8' });
+    const match = result.stdout?.trim().match(/^127\.0\.0\.1:(\d+)$/);
+    if (result.error || result.status !== 0 || !match) throw new Error(`Unable to discover ${container} port: ${result.stderr || result.error || result.stdout}`);
+    return Number(match[1]);
+}
 
 async function ensureDirectories() {
     if (!fs.existsSync(TEMP_DIR)) {
@@ -30,7 +38,7 @@ async function startStellarQuickstart() {
             'run',
             '-d',
             '--name', STELLAR_CONTAINER,
-            '-p', '8000:8000',
+            '-p', '127.0.0.1::8000',
             STELLAR_DOCKER_IMAGE,
             '--local',
         ]);
@@ -40,7 +48,7 @@ async function startStellarQuickstart() {
                 reject(new Error(`Failed to start Stellar container: ${code}`));
             } else {
                 ownedContainers.add(STELLAR_CONTAINER);
-                resolve();
+                try { stellarPort = publishedPort(STELLAR_CONTAINER, 8000); resolve(); } catch (error) { reject(error); }
             }
         });
 
@@ -56,7 +64,7 @@ async function startPostgres() {
             'run',
             '-d',
             '--name', POSTGRES_CONTAINER,
-            '-p', `${DB_PORT}:5432`,
+            '-p', '127.0.0.1::5432',
             '-e', `POSTGRES_PASSWORD=${DB_PASSWORD}`,
             '-e', `POSTGRES_USER=${DB_USER}`,
             'postgres:16-alpine',
@@ -67,7 +75,7 @@ async function startPostgres() {
                 reject(new Error(`Failed to start Postgres container: ${code}`));
             } else {
                 ownedContainers.add(POSTGRES_CONTAINER);
-                resolve();
+                try { dbPort = publishedPort(POSTGRES_CONTAINER, 5432); resolve(); } catch (error) { reject(error); }
             }
         });
 
@@ -89,6 +97,7 @@ async function createDatabase() {
         try {
             const result = spawnSync('psql', [
                 '-h', DB_HOST,
+                '-p', String(dbPort),
                 '-U', DB_USER,
                 '-tc',
                 'SELECT 1',
@@ -109,7 +118,7 @@ async function createDatabase() {
     }
 
     // Create database
-    const result = spawnSync('psql', ['-h', DB_HOST, '-U', DB_USER, '-v', 'ON_ERROR_STOP=1', '-c', `CREATE DATABASE ${DB_NAME};`], { env, encoding: 'utf8' });
+    const result = spawnSync('psql', ['-h', DB_HOST, '-p', String(dbPort), '-U', DB_USER, '-v', 'ON_ERROR_STOP=1', '-c', `CREATE DATABASE ${DB_NAME};`], { env, encoding: 'utf8' });
     if (result.error || result.status !== 0) throw new Error(`Database creation failed: ${result.stderr || result.error}`);
 }
 
@@ -118,7 +127,7 @@ async function runMigrations() {
 
     const env = {
         ...process.env,
-        DATABASE_URL: `postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}`,
+        DATABASE_URL: `postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${dbPort}/${DB_NAME}`,
     };
 
     const migrationsDir = path.join(__dirname, '..', 'apps', 'backend', 'migrations');
@@ -131,7 +140,7 @@ async function runMigrations() {
         const upSection = sql.split('-- migrate:up')[1]?.split('-- migrate:down')[0];
 
         if (upSection) {
-            const result = spawnSync('psql', ['-h', DB_HOST, '-U', DB_USER, '-d', DB_NAME, '-v', 'ON_ERROR_STOP=1', '-c', upSection], { env: { ...env, PGPASSWORD: DB_PASSWORD }, encoding: 'utf8' });
+            const result = spawnSync('psql', ['-h', DB_HOST, '-p', String(dbPort), '-U', DB_USER, '-d', DB_NAME, '-v', 'ON_ERROR_STOP=1', '-c', upSection], { env: { ...env, PGPASSWORD: DB_PASSWORD }, encoding: 'utf8' });
             if (result.error || result.status !== 0) throw new Error(`Migration ${file} failed: ${result.stderr || result.error}`);
         }
     }
@@ -161,7 +170,7 @@ async function setup() {
         let rpcReady = false;
         for (let i = 0; i < 90; i++) {
             try {
-                const response = await fetch('http://localhost:8000/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }) });
+                const response = await fetch(`http://127.0.0.1:${stellarPort}/rpc`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }) });
                 const body = await response.json();
                 if (response.ok && body.result?.status === 'healthy') { rpcReady = true; break; }
             } catch (_) { /* service is still starting */ }
@@ -170,21 +179,21 @@ async function setup() {
         if (!rpcReady) throw new Error('Stellar RPC did not become ready');
 
         console.log('E2E test environment ready!');
-        console.log(`Database: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}`);
-        console.log(`Horizon: http://localhost:8000`);
-        console.log(`RPC: http://localhost:8000/rpc`);
+        console.log(`Database: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${dbPort}/${DB_NAME}`);
+        console.log(`Horizon: http://127.0.0.1:${stellarPort}`);
+        console.log(`RPC: http://127.0.0.1:${stellarPort}/rpc`);
 
         return {
             database: {
                 host: DB_HOST,
-                port: DB_PORT,
+                port: dbPort,
                 user: DB_USER,
                 password: DB_PASSWORD,
                 database: DB_NAME,
             },
             stellar: {
-                horizonUrl: 'http://localhost:8000',
-                rpcUrl: 'http://localhost:8000/rpc',
+                horizonUrl: `http://127.0.0.1:${stellarPort}`,
+                rpcUrl: `http://127.0.0.1:${stellarPort}/rpc`,
             },
         };
     } catch (error) {
