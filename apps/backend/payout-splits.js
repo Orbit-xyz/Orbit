@@ -7,11 +7,14 @@ const { sendServerError } = require('./server-error');
 //
 // Wiring:
 //   1. A merchant registers recipients in `merchant_payout_splits`
-//      (recipient_wallet + percentage_basis_points + label).
+//      (recipient_wallet + percentage_basis_points + label), and approves the
+//      split relayer as a token spender (`approve(merchant, relayer, ...)`).
 //   2. When a `payment.settled` event lands, `createPayoutSplitDispatcher`
 //      loads the active splits, converts the settled amount into per-recipient
-//      distributions and submits a forward transfer for each one via the
-//      merchant treasury (directly or through the Orbit relayer).
+//      distributions and moves each share with `transfer_from` out of the
+//      merchant treasury, signed by the relayer as the approved spender.
+//      Merchants that split on-chain with `set_revenue_splits` are skipped,
+//      because the contract already paid their partners during the pull.
 //   3. Every forward transfer is recorded in `payout_distributions`, linking the
 //      primary pull transaction hash to the secondary split transfer hash so the
 //      ledger can be reconciled end-to-end.
@@ -98,9 +101,12 @@ const validatePayoutSplits = (splits) => {
     return active;
 };
 
-// Splits `amountUnits` between the active recipients using basis points. Integer
-// division can leave a rounding remainder; it is awarded to the largest share so
-// the sum of the distributions always equals the settled amount.
+// Splits `amountUnits` between the active recipients using basis points (#495).
+// Each partner's share is rounded down, and whatever the splits do not allocate
+// stays with the merchant: a 3000 bps split of 100 USDC pays the partner 30 and
+// leaves 70 with the merchant. Only when the splits add up to exactly 100% is
+// there nobody left to keep the rounding remainder; it then goes to the largest
+// share so the distributions sum to the full settled amount.
 const allocatePayoutSplits = (amountUnits, splits) => {
     const total = toUnits(amountUnits);
     if (total <= 0n) throw new Error('amount must be greater than 0');
@@ -109,14 +115,16 @@ const allocatePayoutSplits = (amountUnits, splits) => {
     if (active.length === 0) return [];
 
     let distributed = 0n;
+    let allocatedBps = 0;
     const allocations = active.map((split) => {
         const share = (total * BigInt(split.percentage_basis_points)) / BASIS_POINTS_DENOMINATOR;
         distributed += share;
+        allocatedBps += Number(split.percentage_basis_points);
         return { ...split, amount_units: share };
     });
 
     const remainder = total - distributed;
-    if (remainder > 0n) {
+    if (allocatedBps === BASIS_POINTS_TOTAL && remainder > 0n) {
         let target = 0;
         for (let i = 1; i < allocations.length; i += 1) {
             if (allocations[i].percentage_basis_points > allocations[target].percentage_basis_points) target = i;
@@ -127,12 +135,36 @@ const allocatePayoutSplits = (amountUnits, splits) => {
     return allocations.filter((allocation) => allocation.amount_units > 0n);
 };
 
+// What the merchant keeps after the partners are paid
+const merchantRetainedUnits = (amountUnits, allocations) =>
+    toUnits(amountUnits) - allocations.reduce((sum, allocation) => sum + toUnits(allocation.amount_units), 0n);
+
 // ==========================================
 // STELLAR FORWARDER
 // ==========================================
-// Submits a Soroban SAC `transfer` from the merchant treasury to a split
-// recipient. The treasury (or the split relayer) signs and pays for the forward
-// transfer. `server` is a Soroban RPC server from @stellar/stellar-sdk.
+// Moves a split share from the merchant treasury to a partner with the token's
+// `transfer_from` (#495). The merchant approves the split relayer as a spender
+// once (`approve(merchant, relayer, amount, live_until_ledger)`), and the relayer
+// then signs only as the spender, so the merchant wallet does not have to be the
+// relayer account. A merchant that has not approved enough allowance makes the
+// simulation fail before anything is submitted.
+//
+// `onPrepared(txHash)` is awaited after the transaction is signed and before it is
+// sent, so the caller can persist the hash first: if the process stops after the
+// submit, the next retry finds the hash and checks it instead of paying again.
+// `server` is a Soroban RPC server from @stellar/stellar-sdk.
+class SplitTransferError extends Error {
+    constructor(message, { submitted = false, onChainFailure = false, txHash = null } = {}) {
+        super(message);
+        this.submitted = submitted;
+        this.onChainFailure = onChainFailure;
+        this.txHash = txHash;
+    }
+}
+
+// The split transaction's time bounds; after this it can never be included
+const SPLIT_TX_TIMEOUT_SECONDS = 60;
+
 const createStellarSplitForwarder = ({
     server,
     sourceKeypair,
@@ -147,37 +179,63 @@ const createStellarSplitForwarder = ({
     } = require('@stellar/stellar-sdk');
     const passphrase = networkPassphrase || Networks.TESTNET;
 
-    const transfer = async ({ from, to, amountUnits }) => {
+    const transfer = async ({ from, to, amountUnits, onPrepared = async () => {} }) => {
         if (!server || !sourceKeypair || !tokenContractId) {
             throw new Error('Split forwarder is not configured with an RPC server, treasury key and token contract');
         }
-        const account = await server.getAccount(sourceKeypair.publicKey());
+        const spender = sourceKeypair.publicKey();
+        const account = await server.getAccount(spender);
         const tx = new TransactionBuilder(account, { fee: '1000000', networkPassphrase: passphrase })
             .addOperation(new Contract(tokenContractId).call(
-                'transfer',
+                'transfer_from',
+                Address.fromString(spender).toScVal(),
                 Address.fromString(from).toScVal(),
                 Address.fromString(to).toScVal(),
                 nativeToScVal(BigInt(toUnits(amountUnits)), { type: 'i128' }),
             ))
-            .setTimeout(60)
+            .setTimeout(SPLIT_TX_TIMEOUT_SECONDS)
             .build();
 
-        const prepared = await server.prepareTransaction(tx);
+        let prepared;
+        try {
+            prepared = await server.prepareTransaction(tx);
+        } catch (err) {
+            throw new SplitTransferError(
+                `Split transfer simulation failed; the merchant must approve an allowance for the split relayer ${spender}: ${err.message}`,
+            );
+        }
         prepared.sign(sourceKeypair);
-        const response = await server.sendTransaction(prepared);
+        const txHash = Buffer.from(prepared.hash()).toString('hex');
+        await onPrepared(txHash);
+
+        let response;
+        try {
+            response = await server.sendTransaction(prepared);
+        } catch (err) {
+            // The request may still have reached the network: let the retry pass check the hash
+            throw new SplitTransferError(`Split transfer submission is unconfirmed: ${err.message}`, { submitted: true, txHash });
+        }
         if (response.status !== 'PENDING' && response.status !== 'SUCCESS' && response.status !== 'DUPLICATE') {
-            throw new Error(`Split transfer rejected (${response.status})`);
+            // Rejected before inclusion (e.g. TRY_AGAIN_LATER, ERROR): nothing moved
+            throw new SplitTransferError(`Split transfer rejected (${response.status})`, { txHash });
         }
 
         const deadline = Date.now() + pollTimeoutMs;
-        let confirmation = await server.getTransaction(response.hash);
-        while (confirmation.status === 'NOT_FOUND' && Date.now() < deadline) {
-            await sleep(pollIntervalMs);
-            confirmation = await server.getTransaction(response.hash);
+        let confirmation;
+        try {
+            confirmation = await server.getTransaction(txHash);
+            while (confirmation.status === 'NOT_FOUND' && Date.now() < deadline) {
+                await sleep(pollIntervalMs);
+                confirmation = await server.getTransaction(txHash);
+            }
+        } catch (err) {
+            throw new SplitTransferError(`Split transfer status is unknown: ${err.message}`, { submitted: true, txHash });
         }
-        if (confirmation.status === 'FAILED') throw new Error('Split transfer failed on-chain');
+        if (confirmation.status === 'FAILED') {
+            throw new SplitTransferError('Split transfer failed on-chain', { submitted: true, onChainFailure: true, txHash });
+        }
 
-        return { txHash: response.hash, status: confirmation.status };
+        return { txHash, status: confirmation.status };
     };
 
     const status = async (txHash) => {
@@ -186,24 +244,79 @@ const createStellarSplitForwarder = ({
     };
 
     const treasuryAddress = sourceKeypair.publicKey();
-    return { transfer, status, treasuryAddress };
+    return { transfer, status, treasuryAddress, spenderAddress: treasuryAddress };
+};
+
+// Returns async (merchantWallet) => boolean: whether the Orbit contract already
+// splits this merchant's pulls (set_revenue_splits, #363). Off-chain splits must
+// then stay off, or the partner would be paid twice for the same payment (#495).
+const createOnChainRevenueSplitCheck = ({ server, contractId, networkPassphrase }) => {
+    if (!server || !contractId) return null;
+    const {
+        Account, Address, Contract, Networks, TransactionBuilder, rpc, scValToNative,
+    } = require('@stellar/stellar-sdk');
+    return async (merchantWallet) => {
+        const tx = new TransactionBuilder(new Account(merchantWallet, '0'), {
+            fee: '100', networkPassphrase: networkPassphrase || Networks.TESTNET,
+        })
+            .addOperation(new Contract(contractId).call('get_revenue_splits', Address.fromString(merchantWallet).toScVal()))
+            .setTimeout(30)
+            .build();
+        const sim = await server.simulateTransaction(tx);
+        if (rpc.Api.isSimulationError(sim)) throw new Error(`get_revenue_splits simulation failed: ${sim.error}`);
+        const splits = sim.result?.retval ? scValToNative(sim.result.retval) : [];
+        return Array.isArray(splits) && splits.length > 0;
+    };
 };
 
 // ==========================================
 // SETTLEMENT SPLIT DISPATCHER
 // ==========================================
+// Distribution lifecycle (#495):
+//   pending    row created, nothing signed yet (or an earlier attempt never got
+//              as far as signing)
+//   submitted  signed and possibly on the network; split_tx_hash is stored
+//              before the submit, so its outcome can always be checked
+//   settled    confirmed on-chain
+//   failed     nothing moved: rejected before inclusion or FAILED on-chain
+//   skipped    the merchant splits revenue on-chain with set_revenue_splits, so
+//              the contract already paid the partners during the pull
+// Retries resend pending and failed rows, and submitted rows whose transaction is
+// FAILED, or NOT_FOUND after its time bounds expired. Every attempt is claimed with
+// a compare-and-swap on `attempts`, so two workers never send the same row.
+const RETRYABLE_STATUSES = ['pending', 'failed', 'submitted'];
+
 const createPayoutSplitDispatcher = ({
     supabase,
     forwarder = null,
     logger = console,
     now = () => new Date(),
     getTreasuryWallet = null,
+    // async (merchantWallet) => boolean. True when the contract already splits this
+    // merchant's pulls (set_revenue_splits), in which case nothing is forwarded.
+    hasOnChainRevenueSplits = null,
+    maxAttempts = 5,
+    // A submitted transaction that is still NOT_FOUND after this long has passed its
+    // time bounds and can never be included, so it is safe to send a new one.
+    resubmitAfterMs = (SPLIT_TX_TIMEOUT_SECONDS + 240) * 1000,
 } = {}) => {
+    const update = async (id, patch, guard = null) => {
+        let query = supabase
+            .from('payout_distributions')
+            .update({ ...patch, updated_at: now().toISOString() })
+            .eq('id', id);
+        if (guard) for (const [column, value] of Object.entries(guard)) query = query.eq(column, value);
+        const { data, error } = await query.select();
+        if (error) throw error;
+        return Array.isArray(data) ? data[0] ?? null : data;
+    };
+
     // Creates (or re-uses) the distribution row that links a primary pull hash to
     // one recipient's forward transfer. The unique (primary_tx_hash,
     // recipient_wallet) index makes redelivered settlements safe.
     const claimDistribution = async ({ merchantId, subscriptionId, primaryTxHash, allocation, settledAt }) => {
         const record = {
+            id: crypto.randomUUID(),
             merchant_id: merchantId,
             subscription_id: subscriptionId,
             primary_tx_hash: primaryTxHash,
@@ -213,6 +326,7 @@ const createPayoutSplitDispatcher = ({
             percentage_basis_points: allocation.percentage_basis_points,
             amount_usdc_units: allocation.amount_units.toString(),
             status: 'pending',
+            attempts: 0,
             settled_at: settledAt,
             updated_at: now().toISOString(),
         };
@@ -223,9 +337,9 @@ const createPayoutSplitDispatcher = ({
             .select();
 
         if (error) throw error;
-        // Duplicate: an earlier run already created this distribution.
-        if (Array.isArray(data) && data.length > 0) return { distribution: data[0], created: true };
+        if (Array.isArray(data) && data.length > 0) return data[0];
 
+        // Duplicate: an earlier delivery already created this distribution.
         const { data: existing, error: lookupError } = await supabase
             .from('payout_distributions')
             .select('*')
@@ -233,76 +347,139 @@ const createPayoutSplitDispatcher = ({
             .eq('recipient_wallet', allocation.recipient_wallet)
             .maybeSingle();
         if (lookupError) throw lookupError;
-        return { distribution: existing, created: false };
+        return existing;
     };
 
-    const distributeOne = async (context, allocation) => {
-        const { distribution, created } = await claimDistribution({ ...context, allocation });
-        if (!created) {
-            // Already submitted or settled by a prior delivery of this settlement.
-            return { recipient_wallet: allocation.recipient_wallet, status: distribution?.status ?? 'existing', tx_hash: distribution?.split_tx_hash ?? null, amount_units: allocation.amount_units.toString(), replayed: true };
-        }
+    const summary = (row, extra = {}) => ({
+        id: row.id,
+        recipient_wallet: row.recipient_wallet,
+        status: row.status,
+        tx_hash: row.split_tx_hash ?? null,
+        amount_units: String(row.amount_usdc_units),
+        ...(row.error ? { error: row.error } : {}),
+        ...extra,
+    });
 
-        if (!forwarder) {
-            return { recipient_wallet: allocation.recipient_wallet, status: 'pending', tx_hash: null, amount_units: allocation.amount_units.toString() };
-        }
+    // Whether a row may be sent (again) now. Checks the chain for a stored hash.
+    const resolveInFlight = async (row) => {
+        if (row.status === 'settled' || row.status === 'skipped') return { send: false, row };
+        // Nothing was signed for this row yet, so nothing can be on the network
+        if (!row.split_tx_hash) return { send: true, row };
 
+        // A hash is stored: the transaction may have landed, whatever the status says
+        let chainStatus;
         try {
-            const treasuryWallet = context.treasuryWallet
-                || (typeof getTreasuryWallet === 'function' ? await getTreasuryWallet(context.merchantId) : null);
-            if (!treasuryWallet) throw new Error('Merchant treasury wallet is unknown; cannot forward split');
+            chainStatus = await forwarder.status(row.split_tx_hash);
+        } catch (err) {
+            return { send: false, row: { ...row, error: `status check failed: ${err.message}` } };
+        }
+        if (chainStatus === 'SUCCESS') {
+            const settled = await update(row.id, { status: 'settled', error: null }, { status: row.status, attempts: row.attempts ?? 0 });
+            return { send: false, row: settled || { ...row, status: 'settled' } };
+        }
+        if (chainStatus === 'FAILED') return { send: true, row };
+        // NOT_FOUND: wait until the transaction's time bounds have certainly passed
+        const submittedAt = Date.parse(row.submitted_at || row.updated_at || 0);
+        if (Number.isFinite(submittedAt) && now().getTime() - submittedAt >= resubmitAfterMs) return { send: true, row };
+        return { send: false, row };
+    };
 
+    const treasuryFor = async (context, merchantId) => context.treasuryWallet
+        || (typeof getTreasuryWallet === 'function' ? await getTreasuryWallet(merchantId) : null);
+
+    // Sends one distribution row at most once per claimed attempt.
+    const processDistribution = async (stored, context = {}) => {
+        if (!stored) return null;
+        // Work on a snapshot: the compare-and-swap guard must use the values this
+        // worker read, not whatever another worker wrote in the meantime
+        const row = { ...stored };
+        if (!forwarder) return summary(row);
+
+        const resolved = await resolveInFlight(row);
+        if (!resolved.send) return summary(resolved.row, row.status !== 'pending' || row.split_tx_hash ? { replayed: true } : {});
+        const attempts = Number(row.attempts ?? 0);
+        if (attempts >= maxAttempts) return summary(row, { exhausted: true });
+
+        // Compare-and-swap: only the worker that bumps `attempts` from n to n+1 sends
+        const claimed = await update(
+            row.id,
+            { attempts: attempts + 1, status: 'pending', split_tx_hash: null, submitted_at: null, error: null },
+            { attempts, status: row.status },
+        );
+        if (!claimed) return summary(row, { replayed: true });
+
+        const fail = async (message, patch = {}) => {
+            const failed = await update(claimed.id, { status: 'failed', error: message, ...patch });
+            return summary(failed || { ...claimed, status: 'failed', error: message }, { attempted: true });
+        };
+
+        let treasuryWallet;
+        try {
+            treasuryWallet = await treasuryFor(context, claimed.merchant_id);
+            if (!treasuryWallet) return await fail('Merchant treasury wallet is unknown; cannot forward split');
+            if (typeof hasOnChainRevenueSplits === 'function' && await hasOnChainRevenueSplits(treasuryWallet)) {
+                const skipped = await update(claimed.id, {
+                    status: 'skipped',
+                    error: 'Merchant splits revenue on-chain (set_revenue_splits); the contract already paid this partner',
+                });
+                return summary(skipped || { ...claimed, status: 'skipped' });
+            }
+        } catch (err) {
+            // Could not decide safely (e.g. RPC down): leave it pending for the retry pass
+            const pending = await update(claimed.id, { status: 'pending', error: err.message });
+            return summary(pending || { ...claimed, error: err.message });
+        }
+
+        let current = claimed;
+        const attempt = (r, extra = {}) => summary(r, { attempted: true, ...extra });
+        try {
             const result = await forwarder.transfer({
                 from: treasuryWallet,
-                to: allocation.recipient_wallet,
-                amountUnits: allocation.amount_units,
-                primaryTxHash: context.primaryTxHash,
+                to: claimed.recipient_wallet,
+                amountUnits: toUnits(claimed.amount_usdc_units),
+                primaryTxHash: claimed.primary_tx_hash,
+                onPrepared: async (txHash) => {
+                    current = (await update(claimed.id, {
+                        status: 'submitted', split_tx_hash: txHash, submitted_at: now().toISOString(),
+                    })) || { ...claimed, status: 'submitted', split_tx_hash: txHash };
+                },
             });
             const settled = result.status === 'SUCCESS';
-
-            await supabase
-                .from('payout_distributions')
-                .update({
-                    status: settled ? 'settled' : 'submitted',
-                    split_tx_hash: result.txHash,
-                    error: null,
-                    updated_at: now().toISOString(),
-                })
-                .eq('id', distribution.id);
+            current = (await update(claimed.id, {
+                status: settled ? 'settled' : 'submitted',
+                split_tx_hash: result.txHash,
+                error: null,
+            })) || { ...current, status: settled ? 'settled' : 'submitted', split_tx_hash: result.txHash };
 
             // Audit log links the primary pull transaction hash to the secondary
             // split transfer hash for ledger reconciliation.
             await writeAuditLog(supabase, {
-                merchantId: context.merchantId,
+                merchantId: claimed.merchant_id,
                 actorAddress: treasuryWallet,
                 action: 'payout.split.forward',
                 resourceType: 'payout_distribution',
-                resourceId: distribution.id,
+                resourceId: claimed.id,
                 changesBefore: null,
                 changesAfter: {
-                    primary_tx_hash: context.primaryTxHash,
+                    primary_tx_hash: claimed.primary_tx_hash,
                     split_tx_hash: result.txHash,
-                    subscription_id: context.subscriptionId,
-                    recipient_wallet: allocation.recipient_wallet,
-                    amount_usdc_units: allocation.amount_units.toString(),
-                    percentage_basis_points: allocation.percentage_basis_points,
-                    status: settled ? 'settled' : 'submitted',
+                    subscription_id: claimed.subscription_id ?? null,
+                    recipient_wallet: claimed.recipient_wallet,
+                    amount_usdc_units: String(claimed.amount_usdc_units),
+                    percentage_basis_points: claimed.percentage_basis_points,
+                    status: current.status,
+                    attempt: attempts + 1,
                 },
             });
-
-            return {
-                recipient_wallet: allocation.recipient_wallet,
-                status: settled ? 'settled' : 'submitted',
-                tx_hash: result.txHash,
-                amount_units: allocation.amount_units.toString(),
-            };
+            return attempt(current);
         } catch (err) {
-            logger.error?.('payout split forward failed', { primary_tx_hash: context.primaryTxHash, recipient: allocation.recipient_wallet, error: err.message });
-            await supabase
-                .from('payout_distributions')
-                .update({ status: 'failed', error: err.message, updated_at: now().toISOString() })
-                .eq('id', distribution.id);
-            return { recipient_wallet: allocation.recipient_wallet, status: 'failed', tx_hash: null, error: err.message, amount_units: allocation.amount_units.toString() };
+            logger.error?.('payout split forward failed', { primary_tx_hash: claimed.primary_tx_hash, recipient: claimed.recipient_wallet, error: err.message });
+            if (err.submitted && !err.onChainFailure) {
+                // Possibly on the network: keep the hash and let the retry pass check it
+                const unknown = await update(claimed.id, { status: 'submitted', error: err.message });
+                return attempt(unknown || { ...current, error: err.message });
+            }
+            return fail(err.message);
         }
     };
 
@@ -346,10 +523,11 @@ const createPayoutSplitDispatcher = ({
 
         const distributions = [];
         for (const allocation of allocations) {
-            distributions.push(await distributeOne(context, allocation));
+            const row = await claimDistribution({ ...context, allocation });
+            distributions.push(await processDistribution(row, context));
         }
 
-        const forwarded = distributions.filter((d) => d.status === 'settled' || d.status === 'submitted');
+        const forwarded = distributions.filter((d) => (d.status === 'settled' || d.status === 'submitted') && !d.replayed);
         if (forwarded.length > 0) {
             await dispatchWebhookEvent(supabase, {
                 merchantId,
@@ -359,24 +537,30 @@ const createPayoutSplitDispatcher = ({
                     primary_tx_hash: primaryTxHash,
                     subscription_id: subscriptionId,
                     amount_usdc_units: toUnits(amountUnits).toString(),
+                    merchant_retained_usdc_units: merchantRetainedUnits(amountUnits, allocations).toString(),
                     distributions: forwarded,
                 },
                 fetchImpl,
             });
         }
 
-        return { skipped: false, primary_tx_hash: primaryTxHash, distributions };
+        return {
+            skipped: false,
+            primary_tx_hash: primaryTxHash,
+            merchant_retained_units: merchantRetainedUnits(amountUnits, allocations).toString(),
+            distributions,
+        };
     };
 
-    // Re-checks in-flight split transfers and marks them settled/failed so the
-    // link between the primary pull and the secondary transfer is authoritative.
+    // Retry pass: settles confirmed transfers and safely resends pending, failed and
+    // expired ones. Safe to run from several workers at once.
     const reconcileDistributions = async ({ merchantId = null, limit = 100 } = {}) => {
-        if (!supabase || !forwarder) return { checked: 0, updated: 0 };
+        if (!supabase || !forwarder) return { checked: 0, updated: 0, retried: 0 };
 
         let query = supabase
             .from('payout_distributions')
             .select('*')
-            .in('status', ['pending', 'submitted'])
+            .in('status', RETRYABLE_STATUSES)
             .order('created_at', { ascending: true })
             .limit(limit);
         if (merchantId) query = query.eq('merchant_id', merchantId);
@@ -385,22 +569,18 @@ const createPayoutSplitDispatcher = ({
         if (error) throw error;
 
         let updated = 0;
-        for (const row of rows ?? []) {
-            if (!row.split_tx_hash) continue;
-            const status = await forwarder.status(row.split_tx_hash);
-            if (status === 'SUCCESS') {
-                await supabase.from('payout_distributions').update({ status: 'settled', error: null, updated_at: now().toISOString() }).eq('id', row.id);
-                updated += 1;
-            } else if (status === 'FAILED') {
-                await supabase.from('payout_distributions').update({ status: 'failed', error: 'Split transfer failed on-chain', updated_at: now().toISOString() }).eq('id', row.id);
-                updated += 1;
-            }
+        let retried = 0;
+        for (const stored of rows ?? []) {
+            const row = { ...stored };
+            const result = await processDistribution(row);
+            if (result && result.status !== row.status) updated += 1;
+            if (result?.attempted) retried += 1;
         }
 
-        return { checked: (rows ?? []).length, updated };
+        return { checked: (rows ?? []).length, updated, retried };
     };
 
-    return { handlePaymentSettled, reconcileDistributions, allocate: allocatePayoutSplits };
+    return { handlePaymentSettled, reconcileDistributions, retryDistributions: reconcileDistributions, allocate: allocatePayoutSplits };
 };
 
 // ==========================================
@@ -601,7 +781,11 @@ module.exports = {
     updatePayoutSplitSchema,
     validatePayoutSplits,
     allocatePayoutSplits,
+    merchantRetainedUnits,
+    SplitTransferError,
+    SPLIT_TX_TIMEOUT_SECONDS,
     createStellarSplitForwarder,
+    createOnChainRevenueSplitCheck,
     createPayoutSplitDispatcher,
     registerPayoutSplitRoutes,
 };

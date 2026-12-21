@@ -24,11 +24,23 @@ jobs:
     defaults:
       run:
         working-directory: apps/backend
+    services:
+      # Real Redis for the Lua-script tests (usage metering, rate limits)
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
       # Dummy values only: the suite uses in-memory fakes and PGlite, never real Supabase or Soroban.
       SUPABASE_URL: http://127.0.0.1:54321
       SUPABASE_SERVICE_ROLE_KEY: dummy-service-role-key
       PRIVACY_MASTER_KEY: test-only-privacy-master-key-32-bytes
+      REDIS_TEST_URL: redis://127.0.0.1:6379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -593,6 +593,7 @@ Content-Type: `application/json`
 | `plan_id` | `string` (UUID) | Yes | Unique ID of the plan being subscribed to. |
 | `customer_wallet_address` | `string` | Yes | Stellar public key (`G...`) of the subscriber. |
 | `wallet_proof` | `object` | Yes | `{ challenge_id, signed_transaction }`, see below. |
+| `vault_tx_hash` | `string` | Recommended | Hash of the transaction that created the vault. See [Vault verification](#vault-verification). |
 
 #### Wallet proof
 
@@ -603,6 +604,19 @@ The challenge is refused with `409 already_subscribed` while the wallet has an o
 
 A challenge is bound to one wallet and one plan, expires after 15 minutes and works once. Both routes share a per-IP limit (`SUBSCRIPTION_RATE_LIMIT_MAX`, default 20 per minute). Invalid coupon codes, here or on the coupon validation routes, are limited separately (`COUPON_FAILURE_MAX`, default 10 per 15 minutes).
 
+#### Vault verification
+
+A subscription is never active without an on-chain vault (#498). Before anything is stored, the backend checks that `vault_tx_hash` succeeded and called an Orbit `create_vault*` entrypoint for this customer and the plan's merchant (sponsored, fee-bumped transactions included). It then reads the vault with `get_vault` and compares its amount, interval and token with the plan, or with the discounted price for a coupon checkout.
+
+| Outcome | Response | Subscription |
+|---|---|---|
+| Vault verified | `201` | `active` (`pending_promo` for coupons) |
+| Transaction not final yet, RPC unavailable, or vault not visible yet | `202` with `verification.reason` | `pending_vault`, re-checked every `VAULT_VERIFICATION_INTERVAL_MS` and activated once verified, or cancelled after `VAULT_VERIFICATION_TIMEOUT_MS` (24 h) |
+| Failed transaction, a vault for another customer or merchant, other terms | `422` with `code` (`vault_transaction_failed`, `wrong_vault_transaction`, `vault_terms_mismatch`) | none |
+| `vault_tx_hash` already used by another subscription | `409 vault_transaction_used` | none |
+
+The `subscription.created` webhook, the coupon redemption count and credential issuing all happen on activation, exactly once. `npm run audit:subscription-vaults` reports active subscriptions created before this check whose vault is missing or has other terms.
+
 #### Example Request
 
 ```bash
@@ -611,7 +625,8 @@ curl -X POST http://localhost:3001/subscriptions \
   -d '{
     "plan_id": "e2a0b3df-2015-4672-9721-a1e94c1408d7",
     "customer_wallet_address": "GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG",
-    "wallet_proof": { "challenge_id": "<challenge_id>", "signed_transaction": "<signed XDR>" }
+    "wallet_proof": { "challenge_id": "<challenge_id>", "signed_transaction": "<signed XDR>" },
+    "vault_tx_hash": "<64-character hex hash of the create_vault transaction>"
   }'
 ```
 
@@ -1177,7 +1192,9 @@ The response provides the first-period discounted quote in raw USDC units or
 fiat major units and the promotion's calendar-month duration. Validating a
 code does **not** reserve a redemption. `POST /subscriptions` accepts optional
 `coupon_code`; the `redeem_coupon_subscription` Postgres function revalidates
-and atomically enforces redemption limits and creates the subscription.
+the coupon and creates the subscription as `pending_vault`. The redemption is
+counted, and its limit enforced, by `activate_coupon_subscription` once the vault
+is verified on-chain (#498), so a checkout without a vault never uses up a coupon.
 
 Migration: run `apps/backend/coupons-migration.sql` in the Supabase SQL editor
 on existing databases. The same schema is appended to `schema.sql` for fresh
@@ -1258,17 +1275,35 @@ Routes (all API-key authenticated):
 | `PATCH` | `/payout-splits/:id` | Update a rule's `percentage_basis_points`, `label` or `is_active`. |
 | `DELETE` | `/payout-splits/:id` | Deactivate a rule. |
 | `GET` | `/payout-distributions` | List recorded distributions and their forward status. |
-| `POST` | `/payout-distributions/reconcile` | Retry `pending` forwards and settle them against the chain. |
+| `POST` | `/payout-distributions/reconcile` | Retry failed, pending and unconfirmed forwards and settle them against the chain. |
 
 Allocation runs when a pull settles (`applyPullOutcome` SUCCESS path, shared by
-`/submit-pull` and `/relay/submit-pull`). Shares are computed with integer math
-and any rounding remainder is awarded to the largest share, so the distributions
-always sum to the settled amount and no dust is left behind. Each distribution is
-recorded before it is forwarded, so a failed transfer becomes a retryable
-`pending` row rather than a lost payout. On-chain transfers are signed by
-`SPLIT_RELAYER_SECRET_KEY` (or `RELAYER_SECRET_KEY`) using the token in
-`SPLIT_TOKEN_CONTRACT_ID` (or `USDC_CONTRACT_ID`); when neither is configured the
-distributions are still recorded as `pending` for manual reconciliation.
+`/submit-pull` and `/relay/submit-pull`). Each partner's share is rounded down and
+the merchant keeps the rest: a 3000 bps split of 100 USDC pays the partner 30 and
+leaves 70 with the merchant (#495). Only when the splits add up to exactly 100% is
+the rounding remainder given to the largest share, so the full amount is
+distributed.
+
+Shares move with the token's `transfer_from`, signed by `SPLIT_RELAYER_SECRET_KEY`
+(or `RELAYER_SECRET_KEY`) as the spender, using the token in
+`SPLIT_TOKEN_CONTRACT_ID` (or `USDC_CONTRACT_ID`). The merchant must approve that
+account once: `approve(merchant, <split relayer>, amount, live_until_ledger)`.
+Merchants that split revenue on-chain with the contract's `set_revenue_splits` are
+skipped (status `skipped`), because the contract already paid their partners
+during the pull.
+
+Each distribution is recorded before it is forwarded, and the signed
+transaction's hash is stored before it is submitted. Failed, pending and
+unconfirmed distributions are retried every `PAYOUT_SPLIT_RETRY_INTERVAL_MS` (and
+by `POST /payout-distributions/reconcile`). A stored hash is checked on-chain
+first and resent only if it failed or its time bounds have expired, and every
+attempt is claimed with a compare-and-swap, so a distribution is never paid twice.
+When no key is configured the distributions stay `pending`.
+
+Migration `20261222000000_payout_split_retries_and_corrections.sql` corrects rows
+stored by the old allocation: unpaid rows get the right amount (the old one is kept
+in `original_amount_usdc_units`), and rows that were already sent record the excess
+in `overpaid_usdc_units`, listed by the `payout_distribution_overpayments` view.
 
 Migration: run `apps/backend/migrations/160-payout-splits.sql` on existing
 databases (also appended to `schema.sql`).
