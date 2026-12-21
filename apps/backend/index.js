@@ -269,8 +269,8 @@ const verifyRequestSignature = requireRequestSignature({
 registerAnalyticsRoutes(app, getSupabase);
 registerPaymentLinkRoutes(app, getSupabase, authenticateMerchant);
 // Merchant notifications and churn survey routes (#446, #447)
-registerMerchantNotificationRoutes(app, getSupabase);
-registerChurnSurveyRoutes(app, getSupabase);
+registerMerchantNotificationRoutes(app, getSupabase, authenticateMerchant);
+registerChurnSurveyRoutes(app, getSupabase, authenticateMerchant);
 // Testnet Friendbot + unsigned USDC trustline setup is opt-in and testnet-only (#515).
 registerDevFundingRoutes(app, {
     getFetch: () => app.locals.fetchImpl,

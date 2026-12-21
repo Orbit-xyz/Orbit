@@ -1,5 +1,6 @@
 const { z } = require('zod');
 const { Parser } = require('json2csv');
+const { createRateLimiter } = require('./rateLimit');
 
 const ChurnSurveyResponseSchema = z.object({
     merchant_id: z.string().uuid(),
@@ -149,95 +150,105 @@ async function getChurnSurveyResponsesByReason(db, merchantId, reason) {
     return data || [];
 }
 
-function registerChurnSurveyRoutes(app, db) {
-    // Submit churn survey response (public endpoint for subscribers)
-    app.post('/api/churn-survey/submit', async (req, res) => {
+// Checks that the subscriber really subscribes to one of the merchant's plans (and
+// to `planId` when given), so a survey cannot be filed against someone else's merchant.
+async function subscriberBelongsToMerchant(db, { merchantId, subscriberWallet, planId }) {
+    let query = db
+        .from('subscriptions')
+        .select('id, plans!inner(merchant_id)')
+        .eq('customer_wallet_address', subscriberWallet)
+        .eq('plans.merchant_id', merchantId);
+    if (planId) query = query.eq('plan_id', planId);
+    const { data, error } = await query.limit(1);
+    if (error) throw error;
+    return Array.isArray(data) && data.length > 0;
+}
+
+// Merchant routes use the authenticated merchant; only submitting a survey is public (#529).
+function registerChurnSurveyRoutes(app, getSupabase, authenticateMerchant) {
+    const submitLimit = createRateLimiter({
+        name: 'churn-survey-submit',
+        store: app.locals.rateLimiters?.ip?.store,
+        windowMs: Number(process.env.CHURN_SURVEY_RATE_LIMIT_WINDOW_MS) || 10 * 60 * 1000,
+        limit: Number(process.env.CHURN_SURVEY_RATE_LIMIT_MAX) || 10,
+        keyGenerator: (req) => req.ip,
+        message: 'Too many survey submissions, please retry later',
+    });
+    const handle = (fn) => async (req, res) => {
         try {
-            const { merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted } = req.body;
-
-            ChurnSurveyResponseSchema.parse({
-                merchant_id,
-                subscriber_wallet,
-                plan_id,
-                reason,
-                comment,
-                retention_accepted,
-            });
-
-            const response = await submitChurnSurveyResponse(db, {
-                merchantId: merchant_id,
-                subscriberWallet: subscriber_wallet,
-                planId: plan_id,
-                reason,
-                comment,
-                retentionAccepted: retention_accepted,
-            });
-
-            res.json({ success: true, id: response.id });
+            const db = getSupabase();
+            if (!db) return res.status(503).json({ error: 'Database unavailable' });
+            await fn(db, req, res);
         } catch (error) {
             res.status(400).json({ error: error.message });
         }
-    });
+    };
+    const dateOrNull = (value) => (value ? new Date(value).toISOString() : null);
+
+    // Submit churn survey response (public endpoint for subscribers)
+    app.post('/api/churn-survey/submit', submitLimit, handle(async (db, req, res) => {
+        const { merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted } = req.body || {};
+
+        ChurnSurveyResponseSchema.parse({
+            merchant_id,
+            subscriber_wallet,
+            plan_id,
+            reason,
+            comment,
+            retention_accepted,
+        });
+
+        if (!await subscriberBelongsToMerchant(db, {
+            merchantId: merchant_id, subscriberWallet: subscriber_wallet, planId: plan_id,
+        })) {
+            return res.status(403).json({ error: 'Subscriber does not belong to this merchant or plan' });
+        }
+
+        const response = await submitChurnSurveyResponse(db, {
+            merchantId: merchant_id,
+            subscriberWallet: subscriber_wallet,
+            planId: plan_id,
+            reason,
+            comment,
+            retentionAccepted: retention_accepted,
+        });
+
+        res.json({ success: true, id: response.id });
+    }));
 
     // Get survey aggregates (merchant endpoint)
-    app.get('/api/churn-survey/aggregates', async (req, res) => {
-        try {
-            const { merchant_id, start_date, end_date } = req.query;
-
-            if (!merchant_id) {
-                return res.status(400).json({ error: 'merchant_id required' });
-            }
-
-            const aggregates = await getChurnSurveyAggregates(db, {
-                merchantId: merchant_id,
-                startDate: start_date ? new Date(start_date).toISOString() : null,
-                endDate: end_date ? new Date(end_date).toISOString() : null,
-            });
-
-            res.json(aggregates);
-        } catch (error) {
-            res.status(400).json({ error: error.message });
-        }
-    });
+    app.get('/api/churn-survey/aggregates', authenticateMerchant, handle(async (db, req, res) => {
+        const { start_date, end_date } = req.query;
+        const aggregates = await getChurnSurveyAggregates(db, {
+            merchantId: req.merchant.id,
+            startDate: dateOrNull(start_date),
+            endDate: dateOrNull(end_date),
+        });
+        res.json(aggregates);
+    }));
 
     // Export survey data as CSV
-    app.get('/api/churn-survey/export', async (req, res) => {
-        try {
-            const { merchant_id, start_date, end_date } = req.query;
+    app.get('/api/churn-survey/export', authenticateMerchant, handle(async (db, req, res) => {
+        const { start_date, end_date } = req.query;
+        const csv = await exportChurnSurveyData(db, {
+            merchantId: req.merchant.id,
+            startDate: dateOrNull(start_date),
+            endDate: dateOrNull(end_date),
+        });
 
-            if (!merchant_id) {
-                return res.status(400).json({ error: 'merchant_id required' });
-            }
-
-            const csv = await exportChurnSurveyData(db, {
-                merchantId: merchant_id,
-                startDate: start_date ? new Date(start_date).toISOString() : null,
-                endDate: end_date ? new Date(end_date).toISOString() : null,
-            });
-
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', `attachment; filename="churn-survey-${Date.now()}.csv"`);
-            res.send(csv);
-        } catch (error) {
-            res.status(400).json({ error: error.message });
-        }
-    });
+        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Disposition', `attachment; filename="churn-survey-${Date.now()}.csv"`);
+        res.send(csv);
+    }));
 
     // Get responses by reason (merchant endpoint)
-    app.get('/api/churn-survey/responses-by-reason', async (req, res) => {
-        try {
-            const { merchant_id, reason } = req.query;
-
-            if (!merchant_id || !reason) {
-                return res.status(400).json({ error: 'merchant_id and reason required' });
-            }
-
-            const responses = await getChurnSurveyResponsesByReason(db, merchant_id, reason);
-            res.json({ responses });
-        } catch (error) {
-            res.status(400).json({ error: error.message });
+    app.get('/api/churn-survey/responses-by-reason', authenticateMerchant, handle(async (db, req, res) => {
+        const { reason } = req.query;
+        if (!reason) {
+            return res.status(400).json({ error: 'reason required' });
         }
-    });
+        res.json({ responses: await getChurnSurveyResponsesByReason(db, req.merchant.id, reason) });
+    }));
 }
 
 module.exports = {

@@ -212,113 +212,68 @@ function createNotificationEmitters(db) {
     };
 }
 
-function registerMerchantNotificationRoutes(app, db) {
-    // List notifications
-    app.get('/api/notifications', async (req, res) => {
+const clampInt = (value, fallback, min, max) => {
+    const parsed = parseInt(value, 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(Math.max(parsed, min), max);
+};
+
+// Every route here is for the authenticated merchant only: the merchant comes from
+// the API key or wallet session, never from the query string or body (#529).
+function registerMerchantNotificationRoutes(app, getSupabase, authenticateMerchant) {
+    const handle = (fn) => async (req, res) => {
         try {
-            const { merchant_id, limit = 50, offset = 0, unread_only = false } = req.query;
-
-            if (!merchant_id) {
-                return res.status(400).json({ error: 'merchant_id required' });
-            }
-
-            const result = await listNotifications(db, merchant_id, {
-                limit: parseInt(limit),
-                offset: parseInt(offset),
-                unreadOnly: unread_only === 'true',
-            });
-
-            res.json(result);
+            const db = getSupabase();
+            if (!db) return res.status(503).json({ error: 'Database unavailable' });
+            await fn(db, req.merchant.id, req, res);
         } catch (error) {
             res.status(400).json({ error: error.message });
         }
-    });
+    };
+
+    // List notifications
+    app.get('/api/notifications', authenticateMerchant, handle(async (db, merchantId, req, res) => {
+        const { limit, offset, unread_only: unreadOnly } = req.query;
+        const result = await listNotifications(db, merchantId, {
+            limit: clampInt(limit, 50, 1, 100),
+            offset: clampInt(offset, 0, 0, Number.MAX_SAFE_INTEGER),
+            unreadOnly: unreadOnly === 'true',
+        });
+        res.json(result);
+    }));
 
     // Get unread count
-    app.get('/api/notifications/unread-count', async (req, res) => {
-        try {
-            const { merchant_id } = req.query;
-
-            if (!merchant_id) {
-                return res.status(400).json({ error: 'merchant_id required' });
-            }
-
-            const count = await getUnreadCount(db, merchant_id);
-            res.json({ unread_count: count });
-        } catch (error) {
-            res.status(400).json({ error: error.message });
-        }
-    });
+    app.get('/api/notifications/unread-count', authenticateMerchant, handle(async (db, merchantId, req, res) => {
+        res.json({ unread_count: await getUnreadCount(db, merchantId) });
+    }));
 
     // Mark notification as read
-    app.post('/api/notifications/mark-read', async (req, res) => {
-        try {
-            const { merchant_id, notification_id, mark_all_read } = req.body;
-
-            if (!merchant_id) {
-                return res.status(400).json({ error: 'merchant_id required' });
-            }
-
-            const result = await markAsRead(
-                db,
-                merchant_id,
-                mark_all_read ? null : notification_id
-            );
-
-            res.json(result);
-        } catch (error) {
-            res.status(400).json({ error: error.message });
+    app.post('/api/notifications/mark-read', authenticateMerchant, handle(async (db, merchantId, req, res) => {
+        const parsed = MarkReadSchema.parse(req.body || {});
+        if (!parsed.mark_all_read && !parsed.notification_id) {
+            return res.status(400).json({ error: 'notification_id or mark_all_read required' });
         }
-    });
+        res.json(await markAsRead(db, merchantId, parsed.mark_all_read ? null : parsed.notification_id));
+    }));
 
     // Delete notification
-    app.delete('/api/notifications/:notification_id', async (req, res) => {
-        try {
-            const { notification_id } = req.params;
-            const { merchant_id } = req.query;
-
-            if (!merchant_id) {
-                return res.status(400).json({ error: 'merchant_id required' });
-            }
-
-            await deleteNotification(db, merchant_id, notification_id);
-            res.json({ success: true });
-        } catch (error) {
-            res.status(400).json({ error: error.message });
-        }
-    });
+    app.delete('/api/notifications/:notification_id', authenticateMerchant, handle(async (db, merchantId, req, res) => {
+        await deleteNotification(db, merchantId, req.params.notification_id);
+        res.json({ success: true });
+    }));
 
     // Get notification preferences
-    app.get('/api/notifications/preferences', async (req, res) => {
-        try {
-            const { merchant_id } = req.query;
-
-            if (!merchant_id) {
-                return res.status(400).json({ error: 'merchant_id required' });
-            }
-
-            const prefs = await getNotificationPreferences(db, merchant_id);
-            res.json(prefs);
-        } catch (error) {
-            res.status(400).json({ error: error.message });
-        }
-    });
+    app.get('/api/notifications/preferences', authenticateMerchant, handle(async (db, merchantId, req, res) => {
+        res.json(await getNotificationPreferences(db, merchantId));
+    }));
 
     // Update notification preferences
-    app.post('/api/notifications/preferences', async (req, res) => {
-        try {
-            const { merchant_id, event_types } = req.body;
-
-            if (!merchant_id || !event_types) {
-                return res.status(400).json({ error: 'merchant_id and event_types required' });
-            }
-
-            const updated = await updateNotificationPreferences(db, merchant_id, event_types);
-            res.json(updated);
-        } catch (error) {
-            res.status(400).json({ error: error.message });
-        }
-    });
+    app.post('/api/notifications/preferences', authenticateMerchant, handle(async (db, merchantId, req, res) => {
+        const { event_types: eventTypes } = z.object({
+            event_types: z.array(z.string().min(1).max(100)).max(50),
+        }).parse(req.body || {});
+        res.json(await updateNotificationPreferences(db, merchantId, eventTypes));
+    }));
 }
 
 module.exports = {
