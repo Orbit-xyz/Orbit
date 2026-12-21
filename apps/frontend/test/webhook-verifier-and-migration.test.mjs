@@ -118,6 +118,7 @@ test("Plan migration campaign deprecates legacy plan for new signups while servi
   assert.equal(calculateEffectivePlanPrice(30.0, 20), 24.0);
 
   const { campaign, updatedLegacyPlan } = createPlanMigrationCampaign({
+    demo: true,
     legacyPlan,
     targetPlan,
     sunsetDate: "2026-12-01T00:00:00.000Z",
@@ -142,13 +143,13 @@ test("Plan migration campaign deprecates legacy plan for new signups while servi
   assert.equal(gracePolicy.allowExistingSubscriberPulls, true);
   assert.equal(gracePolicy.lifecycleStage, "deprecated_grace_period");
 
-  // After sunset date: both new signups and unmigrated pulls disabled
+  // Approval expiry does not itself cancel on-chain vaults
   const postSunsetPolicy = evaluatePlanLifecyclePolicy(
     updatedLegacyPlan,
     "2026-12-02T00:00:00.000Z"
   );
   assert.equal(postSunsetPolicy.allowNewSignups, false);
-  assert.equal(postSunsetPolicy.allowExistingSubscriberPulls, false);
+  assert.equal(postSunsetPolicy.allowExistingSubscriberPulls, true);
   assert.equal(postSunsetPolicy.lifecycleStage, "sunset_enforced");
 
   // Simulate 1-click subscriber upgrades & verify progress stats
@@ -175,4 +176,18 @@ test("Plan migration campaign deprecates legacy plan for new signups while servi
     sunsetEnforced.subscribers.filter((s) => s.state === "sunset_expired").length,
     2
   );
+});
+
+test("current backend nonce-bearing signatures verify against the exact edited payload (#467)", () => {
+  const secret = "whsec_test_nonce";
+  const timestamp = 1760000000;
+  const nonce = "00000000-0000-4000-8000-000000000001";
+  const rawBody = JSON.stringify({ event: "payment.settled", custom: "edited", test: true });
+  const digest = crypto.createHmac("sha256", secret).update(timestamp + "." + nonce + "." + rawBody).digest("hex");
+  const signatureHeader = "t=" + timestamp + ",n=" + nonce + ",v1=" + digest;
+  assert.equal(verifyWebhookSignature({ signingSecret: secret, rawBody, signatureHeader, nowUnixSeconds: timestamp }).isValid, true);
+  assert.equal(verifyWebhookSignature({ signingSecret: secret, rawBody: rawBody + " ", signatureHeader, nowUnixSeconds: timestamp }).isValid, false);
+});
+test("frontend helpers refuse to create live migration campaigns (#466)", () => {
+  assert.throws(() => createPlanMigrationCampaign({}), /backend/);
 });

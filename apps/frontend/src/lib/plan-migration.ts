@@ -2,7 +2,7 @@
  * Automated Plan Migration & Bulk Subscriber Tier Transfer Engine (#183)
  *
  * Handles non-custodial Soroban subscription plan deprecation, sunset enforcement,
- * grandfathered discount pricing, MRR impact analytics, cryptographic subscriber
+ * grandfathered discount pricing, MRR impact analytics, server-issued subscriber
  * migration link generation, and 1-click Freighter allowance upgrade execution.
  */
 
@@ -12,29 +12,13 @@ import type {
   SubscriptionPlan,
 } from "../components/dashboard/dashboard-types";
 
-function computeMigrationDigestHex(key: string, payload: string): string {
-  const input = `${key}::${payload}`;
-  const out: string[] = [];
-  let h1 = 0x811c9dc5;
-  let h2 = 0xcbf29ce4;
-  for (let round = 0; round < 5; round++) {
-    for (let i = 0; i < input.length; i++) {
-      const code = input.charCodeAt(i);
-      h1 = Math.imul(h1 ^ code ^ round, 0x01000193) >>> 0;
-      h2 = Math.imul(h2 ^ ((code << 3) | (code >>> 5)), 0x1b873593) >>> 0;
-    }
-    out.push(h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0"));
-  }
-  return out.join("").slice(0, 64);
-}
-
 export interface CreateMigrationCampaignInput {
   legacyPlan: SubscriptionPlan;
   targetPlan: SubscriptionPlan;
   sunsetDate: string;
   discountPercent?: number;
   baseUrl?: string;
-  signingKey?: string;
+  demo?: boolean;
   subscriberWallets?: Array<{ id?: string; walletAddress: string; email?: string }>;
 }
 
@@ -94,7 +78,7 @@ export function calculateEffectivePlanPrice(
 }
 
 /**
- * Generates a deterministic signed migration token & one-click upgrade URL
+ * Generates an explicitly non-redeemable demo link
  * for a subscriber transitioning from `legacyPlanId` to `targetPlanId`.
  */
 export function generateSubscriberMigrationLink(params: {
@@ -106,33 +90,18 @@ export function generateSubscriberMigrationLink(params: {
   effectiveAmount: number;
   sunsetDate: string;
   baseUrl?: string;
-  signingKey?: string;
+  demo?: boolean;
 }): { token: string; url: string } {
-  const baseUrl = (params.baseUrl || "https://orbitpay.xyz").replace(/\/+$/, "");
-  const signingKey = params.signingKey || "orbit_migration_campaign_signing_key_v1";
-  const payload = [
-    params.campaignId,
-    params.subscriberId,
-    params.walletAddress,
-    params.legacyPlanId,
-    params.targetPlanId,
-    params.effectiveAmount.toFixed(2),
-    params.sunsetDate,
-  ].join(":");
-
-  const digest = computeMigrationDigestHex(signingKey, payload).slice(0, 24);
-  const token = `mig_${digest}`;
-  const url = `${baseUrl}/migrate/${encodeURIComponent(params.campaignId)}?sub=${encodeURIComponent(
-    params.subscriberId
-  )}&from=${encodeURIComponent(params.legacyPlanId)}&to=${encodeURIComponent(
-    params.targetPlanId
-  )}&rate=${encodeURIComponent(params.effectiveAmount.toFixed(2))}&token=${token}`;
+  if (params.demo !== true) throw new Error("Live migration links must be issued by the backend.");
+  const baseUrl = (params.baseUrl || "https://useorbit.xyz").replace(new RegExp("/+$"), "");
+  const token = "demo_" + encodeURIComponent(params.campaignId + ":" + params.subscriberId);
+  const url = baseUrl + "/migrate/" + token;
 
   return { token, url };
 }
 
 /**
- * Creates a Plan Migration Campaign, deprecating the legacy plan for new signups
+ * Creates an in-memory demo campaign, deprecating the demo plan for new signups
  * while generating individual pre-authenticated migration links for active subscribers.
  */
 export function createPlanMigrationCampaign(
@@ -141,6 +110,7 @@ export function createPlanMigrationCampaign(
   campaign: PlanMigrationCampaign;
   updatedLegacyPlan: SubscriptionPlan;
 } {
+  if (input.demo !== true) throw new Error("Live migration campaigns must be persisted by the backend.");
   if (!input.legacyPlan || !input.targetPlan) {
     throw new Error("Both legacy and target subscription plans are required.");
   }
@@ -178,7 +148,7 @@ export function createPlanMigrationCampaign(
       effectiveAmount: effectiveTargetAmount,
       sunsetDate: input.sunsetDate,
       baseUrl: input.baseUrl,
-      signingKey: input.signingKey,
+      demo: true,
     });
 
     return {
@@ -194,7 +164,7 @@ export function createPlanMigrationCampaign(
       discountPercent,
       migrationToken: token,
       migrationUrl: url,
-      state: "notified",
+      state: "pending",
     };
   });
 
@@ -254,9 +224,9 @@ export function evaluatePlanLifecyclePolicy(
     if (isPastSunset) {
       return {
         allowNewSignups: false,
-        allowExistingSubscriberPulls: false,
+        allowExistingSubscriberPulls: true,
         lifecycleStage: "sunset_enforced",
-        reason: `Sunset date (${plan.sunsetDate}) reached; unmigrated legacy vaults are now paused.`,
+        reason: `Sunset date (${plan.sunsetDate}) reached; migration approval links have expired. Existing vaults require a separate cancellation to stop billing.`,
       };
     }
 
@@ -277,7 +247,7 @@ export function evaluatePlanLifecyclePolicy(
 }
 
 /**
- * Executes a subscriber's one-click Freighter allowance upgrade, transitioning
+ * Simulates a demo subscriber upgrade, transitioning
  * their record to `migrated` with an on-chain Soroban transaction hash.
  */
 export function completeSubscriberTierUpgrade(
@@ -286,9 +256,8 @@ export function completeSubscriberTierUpgrade(
   txHash?: string,
   migratedAt: string = new Date().toISOString()
 ): PlanMigrationCampaign {
-  const resolvedTxHash =
-    txHash ||
-    `0x${computeMigrationDigestHex(campaign.id, `${subscriberId}:${migratedAt}`).slice(0, 40)}`;
+  if (!campaign.id.startsWith("camp_")) throw new Error("Live migrations require confirmed chain evidence.");
+  const resolvedTxHash = txHash || "DEMO_SIMULATION_NO_TRANSACTION";
 
   const updatedSubscribers = campaign.subscribers.map((sub) => {
     if (sub.subscriberId !== subscriberId && sub.id !== subscriberId) {

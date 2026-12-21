@@ -1,3 +1,4 @@
+import { liveRequest } from "./api";
 const API_BASE = typeof window !== 'undefined' ? window.location.origin : '';
 
 export interface ApiResponse<T> {
@@ -42,56 +43,22 @@ async function fetchApi<T>(
   }
 }
 
+async function giftRequest<T>(path: string, body?: unknown, merchant = true): Promise<ApiResponse<T>> {
+  try { return { success: true, data: await liveRequest<T>(path, body, undefined, merchant) }; }
+  catch (error) { return { success: false, error: error instanceof Error ? error.message : "Gift pass request failed" }; }
+}
 export const giftPassesApi = {
-  async createBatch(input: {
-    merchant_id: string;
-    plan_id?: string;
-    quantity: number;
-    months: number;
-    unit_price: number;
-    origin?: string;
-  }) {
-    return fetchApi('/api/gift-passes/create', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+  createBatch(input: { plan_id: string; quantity: number; months: number }) {
+    return giftRequest("/gift-passes/create", input);
   },
-
-  async confirmPayment(batchId: string, txHash: string) {
-    return fetchApi('/api/gift-passes/confirm-payment', {
-      method: 'POST',
-      body: JSON.stringify({
-        batch_id: batchId,
-        tx_hash: txHash,
-      }),
-    });
+  confirmPayment(batchId: string, txHash: string) {
+    return giftRequest("/gift-passes/confirm-payment", { batch_id: batchId, tx_hash: txHash });
   },
-
-  async claim(code: string, walletAddress: string): Promise<ApiResponse<{ pass?: unknown }>> {
-    return fetchApi<{ pass?: unknown }>('/api/gift-passes/claim', {
-      method: 'POST',
-      body: JSON.stringify({
-        code,
-        wallet_address: walletAddress,
-      }),
-    });
+  claim(code: string, walletAddress: string, proof: { challenge_id: string; signed_transaction: string }) {
+    return giftRequest("/gift-passes/claim", { code, wallet_address: walletAddress, wallet_proof: proof }, false);
   },
-
-  async listPasses(merchantId: string, limit = 50, offset = 0) {
-    return fetchApi(`/api/gift-passes?merchant_id=${merchantId}&limit=${limit}&offset=${offset}`, {
-      method: 'GET',
-    });
-  },
-
-  async revokeBatch(merchantId: string, batchId: string) {
-    return fetchApi('/api/gift-passes/revoke', {
-      method: 'POST',
-      body: JSON.stringify({
-        merchant_id: merchantId,
-        batch_id: batchId,
-      }),
-    });
-  },
+  listPasses() { return giftRequest("/gift-passes"); },
+  revokeBatch(batchId: string) { return giftRequest("/gift-passes/revoke", { batch_id: batchId }); },
 };
 
 export const notificationsApi = {

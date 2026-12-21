@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "@/lib/auth-context";
+import { isDemoModeSession } from "@/lib/demo-mode";
 import { ApiKeyRecord, WebhookEndpoint, WebhookDeliveryLog } from "../dashboard-types";
 import { CreateApiKeyModal } from "../modals/create-api-key-modal";
 import { ApiPlayground } from "../api-playground";
@@ -39,12 +40,12 @@ import {
   revokeApiKey,
   fetchWebhooks,
   createWebhook,
+  updateWebhook,
   deleteWebhook,
   fetchWebhookDeliveries,
   resendWebhookDelivery,
   sendTestWebhook,
 } from "@/lib/api";
-import { isDemoModeSession } from "@/lib/demo-mode";
 import {
   verifyWebhookSignature,
   generateSignedWebhookTestBundle,
@@ -179,23 +180,24 @@ export function DevelopersView() {
   const { can } = useTeam();
   const canManageKeys = can("manageKeys");
 
+  const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE === "true" && isDemoModeSession(user?.id);
+
   // API Keys state
-  const isDemoMode = isDemoModeSession(user?.id);
   const [keys, setKeys] = useState<ApiKeyRecord[]>(() => (isDemoMode ? INITIAL_KEYS : []));
   const [isCreateKeyModalOpen, setIsCreateKeyModalOpen] = useState(false);
   const [keysLoading, setKeysLoading] = useState(false);
   const [keysError, setKeysError] = useState("");
 
   // Webhooks state
-  const [webhooks, setWebhooks] = useState<WebhookEndpoint[]>(INITIAL_WEBHOOKS);
-  const [deliveries, setDeliveries] = useState<WebhookDeliveryLog[]>(INITIAL_DELIVERIES);
+  const [webhooks, setWebhooks] = useState<WebhookEndpoint[]>(isDemoMode ? INITIAL_WEBHOOKS : []);
+  const [deliveries, setDeliveries] = useState<WebhookDeliveryLog[]>(isDemoMode ? INITIAL_DELIVERIES : []);
   const [isRegisterWebhookModalOpen, setIsRegisterWebhookModalOpen] = useState(false);
   const [editingWebhook, setEditingWebhook] = useState<WebhookEndpoint | null>(null);
   const [copiedSecretId, setCopiedSecretId] = useState<string | null>(null);
 
   // Sandbox state
   const [sandboxEvent, setSandboxEvent] = useState<string>("payment.settled");
-  const [sandboxUrl, setSandboxUrl] = useState<string>("https://api.yourcompany.com/webhooks/orbit");
+  const [sandboxUrl, setSandboxUrl] = useState<string>(isDemoMode ? INITIAL_WEBHOOKS[0].url : "");
   const [sandboxPayload, setSandboxPayload] = useState<string>(() =>
     JSON.stringify(
       {
@@ -213,8 +215,12 @@ export function DevelopersView() {
   );
   const [isSendingSandbox, setIsSendingSandbox] = useState(false);
   const [sandboxResult, setSandboxResult] = useState<{
-    status: number;
-    latency: number;
+    status: number | null;
+    latency: number | null;
+    requestHeaders?: Record<string, string>;
+    responseHeaders?: Record<string, string>;
+    requestBody?: string;
+    demo?: boolean;
     signature: string;
     body: string;
     success: boolean;
@@ -291,22 +297,22 @@ export function DevelopersView() {
 
   // Load real webhooks and deliveries from backend if user exists
   const loadWebhooksData = useCallback(async () => {
+    if (isDemoMode) return;
+    setWebhooks([]);
+    setDeliveries([]);
+    setSandboxResult(null);
     if (!user?.id) return;
-
     try {
-      const endpoints = await fetchWebhooks(user.id);
-      if (endpoints && endpoints.length > 0) {
-        setWebhooks(endpoints);
-        setSandboxUrl(endpoints[0].url);
-      }
-      const logs = await fetchWebhookDeliveries(user.id);
-      if (logs?.deliveries && logs.deliveries.length > 0) {
-        setDeliveries(logs.deliveries);
-      }
-    } catch {
-      // Fallback gracefully to interactive default data
+      const [endpoints, logs] = await Promise.all([
+        fetchWebhooks(user.id), fetchWebhookDeliveries(user.id),
+      ]);
+      setWebhooks(endpoints);
+      setSandboxUrl(endpoints[0]?.url || "");
+      setDeliveries(logs.deliveries || []);
+    } catch (error) {
+      setNotification({ type: "error", message: error instanceof Error ? error.message : "Could not load webhooks." });
     }
-  }, [user?.id]);
+  }, [user?.id, isDemoMode]);
 
   useEffect(() => {
     loadWebhooksData();
@@ -419,114 +425,90 @@ export function DevelopersView() {
   };
 
   // Webhook CRUD handlers
-  const handleSaveWebhook = async (data: { url: string; events: string[]; signingSecret: string }) => {
-    if (user?.id) {
-      try {
-        const created = await createWebhook({
-          merchant_id: user.id,
-          url: data.url,
-          events: data.events,
-          signing_secret: data.signingSecret,
-        });
-        setWebhooks((prev) => [created, ...prev]);
-        setSandboxUrl(created.url);
-        showNotification("success", "Webhook endpoint registered successfully!");
-        return;
-      } catch (err) {
-        console.warn("API create failed, saving to local state", err);
+  const handleSaveWebhook = async (data: { url: string; events: string[] }): Promise<WebhookEndpoint> => {
+    try {
+      let saved: WebhookEndpoint;
+      if (isDemoMode) {
+        saved = {
+          id: editingWebhook?.id || "demo_wh_" + Date.now(), merchant_id: "demo_merchant",
+          ...data, signing_secret: "whsec_demo_only_not_a_live_secret", active: true,
+          created_at: new Date().toISOString(),
+        };
+      } else {
+        if (!user?.id) throw new Error("Sign in before registering an endpoint.");
+        saved = editingWebhook
+          ? await updateWebhook(editingWebhook.id, data)
+          : await createWebhook({ merchant_id: user.id, ...data });
       }
+      setWebhooks((previous) => [saved, ...previous.filter((item) => item.id !== saved.id)]);
+      setSandboxUrl(saved.url);
+      showNotification("success", isDemoMode ? "Demo endpoint saved." : "Webhook endpoint saved.");
+      return saved;
+    } catch (error) {
+      showNotification("error", error instanceof Error ? error.message : "Webhook could not be saved.");
+      throw error;
     }
-
-    // Local / demo mode fallback
-    const newEndpoint: WebhookEndpoint = {
-      id: `wh_${Math.random().toString(36).substring(2, 9)}`,
-      merchant_id: user?.id || "demo_merchant",
-      url: data.url,
-      signing_secret: data.signingSecret,
-      events: data.events,
-      active: true,
-      created_at: new Date().toISOString(),
-    };
-    setWebhooks((prev) => [newEndpoint, ...prev]);
-    setSandboxUrl(newEndpoint.url);
-    showNotification("success", "Webhook endpoint registered successfully!");
   };
 
   const handleDeleteWebhook = async (id: string) => {
-    if (user?.id) {
-      try {
+    try {
+      if (!isDemoMode) {
+        if (!user?.id) throw new Error("Sign in before deleting an endpoint.");
         await deleteWebhook(id);
-      } catch (err) {
-        console.warn("API delete failed, updating local state", err);
       }
+      setWebhooks((previous) => previous.filter((item) => item.id !== id));
+      showNotification("success", isDemoMode ? "Demo endpoint removed." : "Webhook endpoint removed.");
+    } catch (error) {
+      showNotification("error", error instanceof Error ? error.message : "Webhook could not be removed.");
     }
-    setWebhooks((prev) => prev.filter((w) => w.id !== id));
-    showNotification("success", "Webhook endpoint removed.");
   };
 
-  // Test Sandbox Ping
   const handleTriggerSandboxPing = async () => {
     setIsSendingSandbox(true);
     setSandboxResult(null);
-
-    const startTime = performance.now();
-
     try {
-      if (user?.id) {
-        await sendTestWebhook({
-          merchant_id: user.id,
-          event_type: sandboxEvent,
-        });
+      const endpoint = webhooks.find((item) => item.url === sandboxUrl && item.active);
+      if (!endpoint) throw new Error("Choose an active registered endpoint first.");
+      const payload: unknown = JSON.parse(sandboxPayload || "{}");
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        throw new Error("The payload must be a JSON object.");
       }
-
-      // Simulated round-trip dispatch latency & signature
-      await new Promise((r) => setTimeout(r, 650));
-      const latency = Math.round(performance.now() - startTime);
-
-      const parsedPayload = JSON.parse(sandboxPayload || "{}");
-      const mockSignature = `sha256=${Array.from({ length: 48 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
-
-      const newLog: WebhookDeliveryLog = {
-        id: `del_${Math.random().toString(36).substring(2, 8)}`,
-        webhook_id: webhooks[0]?.id || "wh_sandbox",
-        merchant_id: user?.id || "demo_merchant",
-        event_type: sandboxEvent,
-        payload: parsedPayload,
-        request_headers: {
-          "Content-Type": "application/json",
-          "User-Agent": "Orbit-Webhook-Dispatcher/1.0",
-          "X-Orbit-Signature": mockSignature,
-          "X-Orbit-Event": sandboxEvent,
-        },
-        response_status: 200,
-        response_body: '{"received": true, "status": "processed", "acknowledged_by": "developer_sandbox"}',
-        attempt_count: 1,
-        status: "success",
-        created_at: new Date().toISOString(),
-        webhooks: {
-          url: sandboxUrl,
-        },
-      };
-
-      setDeliveries((prev) => [newLog, ...prev]);
-      setSandboxResult({
-        status: 200,
-        latency,
-        signature: mockSignature,
-        body: '{"received": true, "status": "processed"}',
-        success: true,
+      if (isDemoMode) {
+        setSandboxResult({
+          status: 200, latency: null, signature: "Demo only — not sent",
+          body: '{"demo":true,"received":true}', success: true, demo: true,
+          requestBody: JSON.stringify(payload), requestHeaders: {}, responseHeaders: {},
+        });
+        showNotification("success", "Demo simulation only. No request was sent.");
+        return;
+      }
+      if (!user?.id) throw new Error("Sign in before sending a test webhook.");
+      const result = await sendTestWebhook({
+        merchant_id: user.id, webhook_id: endpoint.id, event_type: sandboxEvent,
+        payload: payload as Record<string, unknown>,
       });
-      showNotification("success", `200 OK — Delivered ${sandboxEvent} in ${latency}ms`);
-    } catch (err) {
-      const latency = Math.round(performance.now() - startTime);
+      if (!result.deliveries.length) {
+        showNotification("error", result.message || "No registered endpoint received this event.");
+        return;
+      }
+      setDeliveries((previous) => [...result.deliveries, ...previous]);
+      const delivery = result.deliveries[0];
+      const status = delivery.response_status || null;
+      const success = status !== null && status >= 200 && status < 300;
       setSandboxResult({
-        status: 500,
-        latency,
-        signature: "sha256=err...",
-        body: err instanceof Error ? err.message : "Failed to deliver webhook payload",
-        success: false,
+        status, success, latency: delivery.latency_ms ?? null,
+        signature: delivery.request_headers?.["X-Orbit-Signature"] || "",
+        body: delivery.response_body || "",
+        requestHeaders: delivery.request_headers, responseHeaders: delivery.response_headers,
+        requestBody: delivery.request_body,
       });
-      showNotification("error", "Webhook delivery failed. Inspect the log below.");
+      setVerifierRawBody(delivery.request_body || JSON.stringify(delivery.payload));
+      setVerifierSignatureHeader(delivery.request_headers?.["X-Orbit-Signature"] || "");
+      setVerifierSecret(endpoint.signing_secret);
+      showNotification(success ? "success" : "error",
+        status === null ? "The endpoint did not return an HTTP response." : "Endpoint returned HTTP " + status + ".");
+    } catch (error) {
+      showNotification("error", error instanceof Error ? error.message : "Test dispatch failed.");
     } finally {
       setIsSendingSandbox(false);
     }
@@ -536,7 +518,7 @@ export function DevelopersView() {
   const handleResendDelivery = async (del: WebhookDeliveryLog) => {
     setResendingId(del.id);
     try {
-      if (user?.id) {
+      if (!isDemoMode) {
         const result = await resendWebhookDelivery(del.id);
         setDeliveries(prev => prev.map(item => item.id === del.id ? result.delivery : item));
         setSelectedDelivery(prev => prev?.id === del.id ? result.delivery : prev);
@@ -573,7 +555,7 @@ export function DevelopersView() {
             : null
         );
       }
-      showNotification("success", `Event ${del.event_type} redelivered successfully (200 OK)!`);
+      showNotification("success", "Demo replay simulated; no request was sent.");
     } catch (err) {
       showNotification("error", err instanceof Error ? err.message : "Failed to resend delivery");
     } finally {
@@ -945,14 +927,15 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
             <label className="block text-xs font-semibold text-black uppercase tracking-wider">
               Target Destination URL
             </label>
-            <input
-              type="url"
-              required
+            <select
+              aria-label="Registered webhook endpoint"
               value={sandboxUrl}
               onChange={(e) => setSandboxUrl(e.target.value)}
-              placeholder="https://api.yourdomain.com/webhooks/orbit"
               className="w-full rounded-lg border border-black/10 px-3.5 py-2 font-mono text-xs text-black"
-            />
+            >
+              <option value="">Choose a registered endpoint</option>
+              {webhooks.filter((item) => item.active).map((item) => <option key={item.id} value={item.url}>{item.url}</option>)}
+            </select>
           </div>
 
           {/* Event Type Selector */}
@@ -1010,20 +993,25 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
                       : "bg-red-100 text-red-800 border-red-300"
                   }`}
                 >
-                  HTTP {sandboxResult.status} {sandboxResult.success ? "OK" : "ERROR"}
+                  {sandboxResult.demo ? "DEMO SIMULATION" : sandboxResult.status === null ? "NO HTTP RESPONSE" : "HTTP " + sandboxResult.status + (sandboxResult.success ? " OK" : " FAILED")}
                 </span>
                 <span className="font-mono text-xs font-bold">
-                  Latency: {sandboxResult.latency}ms
+                  Latency: {sandboxResult.latency === null ? "not measured" : sandboxResult.latency + "ms"}
                 </span>
               </div>
               <span className="font-mono text-[10px] text-neutral-600 truncate max-w-xs">
-                Signature: {sandboxResult.signature.slice(0, 18)}...
+                Signature: {sandboxResult.signature || "not available"}
               </span>
             </div>
 
             <div className="text-xs font-mono bg-white/80 p-2.5 rounded border border-black/5 overflow-x-auto">
               {sandboxResult.body}
             </div>
+            <details className="text-xs">
+              <summary>Exact request body and delivery headers</summary>
+              <pre className="mt-2 overflow-auto whitespace-pre-wrap">{sandboxResult.requestBody || ""}</pre>
+              <pre className="mt-2 overflow-auto">{JSON.stringify({ request: sandboxResult.requestHeaders || {}, response: sandboxResult.responseHeaders || {} }, null, 2)}</pre>
+            </details>
           </div>
         )}
       </div>
@@ -1554,6 +1542,7 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
       />
 
       <RegisterWebhookModal
+        key={(editingWebhook?.id || "new") + ":" + isRegisterWebhookModalOpen}
         isOpen={isRegisterWebhookModalOpen}
         onClose={() => setIsRegisterWebhookModalOpen(false)}
         onSave={handleSaveWebhook}

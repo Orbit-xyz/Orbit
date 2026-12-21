@@ -311,6 +311,7 @@ async function safeOutboundRequest(url, options = {}) {
       ok: Boolean(response.ok),
       status: response.status,
       statusText: response.statusText,
+      headers: typeof response.headers?.entries === "function" ? Object.fromEntries(response.headers.entries()) : {},
       body: await readCappedText(response, maxResponseBytes),
     };
   } finally {
@@ -359,14 +360,14 @@ async function dispatchSecureWebhook(url, payload, options = {}) {
 async function deliverToMerchantURL(url, { headers, body, fetchImpl, timeout = DEFAULT_TIMEOUT_MS }) {
   try {
     const result = await safeOutboundRequest(url, { method: "POST", headers, body, fetchImpl, timeout });
-    return { ok: result.ok, responseStatus: result.status, responseBody: result.body };
+    return { ok: result.ok, responseStatus: result.status, responseBody: result.body, responseHeaders: result.headers || {} };
   } catch (err) {
     if (err instanceof WebhookURLError) {
       return { ok: false, responseStatus: 0, responseBody: `Blocked: ${err.message}`, blocked: true };
     }
     return {
       ok: false,
-      responseStatus: 500,
+      responseStatus: 0,
       responseBody: err?.name === "AbortError" ? "Request timed out" : (err?.message || "Connection error").slice(0, MAX_RESPONSE_BODY_BYTES),
     };
   }

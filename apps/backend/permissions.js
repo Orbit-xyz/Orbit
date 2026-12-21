@@ -117,7 +117,15 @@ const ROUTE_PERMISSIONS = Object.freeze({
     'GET /merchant/profile': 'viewer',
     'PATCH /merchant/profile': 'admin',
 
+    // Merchant-managed migrations; subscriber consent routes are public by signed link.
+    'GET /plan-migrations': 'viewer',
+    'POST /plan-migrations': 'admin',
+
     // Gift passes
+    'POST /gift-passes/create': 'admin',
+    'POST /gift-passes/:id/payment': 'admin',
+    'POST /gift-passes/confirm-payment': 'admin',
+    'POST /gift-passes/revoke': 'admin',
     'GET /gift-passes': 'viewer',
     'POST /gift-passes': 'admin',
     'PATCH /gift-passes/:id': 'admin',
@@ -201,6 +209,15 @@ const ROUTE_PERMISSIONS = Object.freeze({
 });
 
 const ROUTE_SCOPES = Object.freeze({
+    'GET /plan-migrations': 'subscribers:read',
+    'POST /plan-migrations': 'plans:write',
+    'GET /gift-passes': 'subscribers:read',
+    'POST /gift-passes/create': 'plans:write',
+    'POST /gift-passes/:id/payment': 'plans:write',
+    'POST /gift-passes/confirm-payment': 'plans:write',
+    'POST /gift-passes/revoke': 'plans:write',
+    'DELETE /gift-passes/:id': 'plans:write',
+    'PATCH /gift-passes/:id': 'plans:write',
     'POST /trigger-pull': 'pull:execute',
     'POST /submit-pull': 'pull:execute',
     'POST /relay/prepare-pull': 'pull:execute',

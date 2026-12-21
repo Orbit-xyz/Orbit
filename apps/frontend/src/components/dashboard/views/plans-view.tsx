@@ -37,7 +37,7 @@ import {
 } from "@/lib/plan-migration";
 import { useAuth } from "@/lib/auth-context";
 import { isDemoModeSession } from "@/lib/demo-mode";
-import { fetchPlans } from "@/lib/api";
+import { fetchPlans, fetchMigrationCampaigns } from "@/lib/api";
 
 export const INITIAL_PLANS: SubscriptionPlan[] = [
   {
@@ -79,6 +79,7 @@ export const INITIAL_PLANS: SubscriptionPlan[] = [
 
 const INITIAL_CAMPAIGN: PlanMigrationCampaign = (() => {
   const { campaign } = createPlanMigrationCampaign({
+    demo: true,
     legacyPlan: INITIAL_PLANS[1],
     targetPlan: INITIAL_PLANS[0],
     sunsetDate: "2026-12-01T23:59:59.000Z",
@@ -107,7 +108,7 @@ export function PlansView({
 }: PlansViewProps = {}) {
   const t = useTranslations("Tables");
   const { user } = useAuth();
-  const isDemoMode = isDemoModeSession(user?.id);
+  const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE === "true" && isDemoModeSession(user?.id);
   const [internalPlans, setInternalPlans] = useState<SubscriptionPlan[]>(() =>
     isDemoMode ? INITIAL_PLANS : []
   );
@@ -145,6 +146,16 @@ export function PlansView({
   const [campaigns, setCampaigns] = useState<PlanMigrationCampaign[]>(() =>
     isDemoMode ? [INITIAL_CAMPAIGN] : []
   );
+  useEffect(() => {
+    if (isDemoMode) return;
+    const controller = new AbortController();
+    const refresh = () => fetchMigrationCampaigns(controller.signal).then(setCampaigns).catch((e) => {
+      if (!controller.signal.aborted) setInternalError(e.message);
+    });
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { controller.abort(); window.removeEventListener("focus", refresh); };
+  }, [isDemoMode, user?.id]);
   const [isMigrationWizardOpen, setIsMigrationWizardOpen] = useState(false);
   const [wizardLegacyPlanId, setWizardLegacyPlanId] = useState<
     string | undefined
@@ -185,6 +196,7 @@ export function PlansView({
     campaignId: string,
     subscriberId: string
   ) => {
+    if (!isDemoMode) return;
     setCampaigns((prev) =>
       prev.map((c) =>
         c.id === campaignId
@@ -766,6 +778,8 @@ export function PlansView({
       />
 
       <PlanMigrationWizardModal
+        key={String(isMigrationWizardOpen) + wizardLegacyPlanId}
+        demoMode={isDemoMode}
         isOpen={isMigrationWizardOpen}
         onClose={() => setIsMigrationWizardOpen(false)}
         plans={plans}
@@ -774,6 +788,7 @@ export function PlansView({
       />
 
       <SubscriberUpgradeModal
+        demoMode={isDemoMode}
         isOpen={Boolean(activeUpgradePreview)}
         onClose={() => setActiveUpgradePreview(null)}
         campaign={activeUpgradePreview?.campaign || null}

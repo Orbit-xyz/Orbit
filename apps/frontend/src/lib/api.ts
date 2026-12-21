@@ -559,7 +559,8 @@ export async function sendTestWebhook(data: {
   merchant_id: string;
   webhook_id?: string;
   event_type?: string;
-}): Promise<{ message: string; event: string }> {
+  payload?: Record<string, unknown>;
+}): Promise<{ message: string; dispatched_count: number; deliveries: WebhookDeliveryLog[]; payload: Record<string, unknown> }> {
   const url = new URL("/webhooks/test", ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
@@ -838,6 +839,9 @@ export interface ApiPlan {
   price_amount?: number | string;
   interval_seconds: number | string;
   created_at: string;
+  deprecated_for_migration?: boolean;
+  migration_sunset_at?: string;
+  migration_target_plan_id?: string;
 }
 
 export interface CreatePlanInput {
@@ -864,7 +868,9 @@ export function mapApiPlanToSubscriptionPlan(item: ApiPlan): SubscriptionPlan {
     intervalDays: Math.max(1, Math.round(intervalSeconds / 86400)),
     network: "stellar-testnet",
     activeSubscribers: 0,
-    status: "active",
+    status: item.deprecated_for_migration ? "deprecated" : "active",
+    sunsetDate: item.migration_sunset_at,
+    migratedToPlanId: item.migration_target_plan_id,
     createdAt: item.created_at || new Date().toISOString(),
   };
 }
@@ -1093,13 +1099,15 @@ export async function deleteMerchantDomain(id: string): Promise<void> {
 
 export interface ApiGiftPass {
   id: string;
-  merchant_id: string;
-  code: string;
+  merchant_id?: string;
+  code?: string;
+  batch_id?: string;
+  expires_at: string;
   plan_id: string;
   plan_name: string;
   months: number;
   amount: number | string;
-  claim_url: string;
+  claim_url?: string;
   state: GiftPass["state"];
   claimed_at?: string | null;
   claimed_by?: string | null;
@@ -1109,21 +1117,21 @@ export interface ApiGiftPass {
 export function mapApiGiftPass(row: ApiGiftPass): GiftPass {
   const months = Number(row.months) || 1;
   const amount = Number(row.amount) || 0;
-  const createdMs = Date.parse(row.created_at) || Date.now();
   return {
     id: row.id,
-    code: row.code,
+    code: row.code || "",
+    batchId: row.batch_id,
     planId: row.plan_id,
     planName: row.plan_name,
     months,
     monthlyAmount: Math.round((amount / months) * 100) / 100,
     amount,
-    claimUrl: row.claim_url,
+    claimUrl: row.claim_url ? new URL(row.claim_url, typeof window === "undefined" ? "https://useorbit.xyz" : window.location.origin).toString() : "",
     state: row.state,
     claimedAt: row.claimed_at || undefined,
     claimedBy: row.claimed_by || undefined,
     createdAt: row.created_at,
-    expiresAt: new Date(createdMs + months * 30 * 86400 * 1000).toISOString(),
+    expiresAt: row.expires_at,
   };
 }
 
@@ -1140,40 +1148,32 @@ export async function fetchGiftPasses(signal?: AbortSignal): Promise<GiftPass[]>
   return (data.passes || []).map(mapApiGiftPass);
 }
 
-export async function createGiftPassesBatch(passes: GiftPass[]): Promise<GiftPass[]> {
-  const res = await fetch(new URL("/gift-passes", ORBIT_API_URL).toString(), {
-    method: "POST",
-    headers: merchantRequestHeaders(),
-    body: JSON.stringify({
-      passes: passes.map((p) => ({
-        code: p.code,
-        plan_id: p.planId,
-        plan_name: p.planName,
-        months: p.months,
-        amount: p.amount,
-        claim_url: p.claimUrl,
-        state: p.state,
-      })),
-    }),
-  });
-  const data = await handleResponse<{ passes?: ApiGiftPass[] }>(
-    res,
-    "Failed to create gift passes"
-  );
-  return (data.passes || []).map(mapApiGiftPass);
+export interface GiftBatch {
+  id: string; created_by_wallet: string; token_contract_id: string; destination_wallet: string;
+  amount_units: string; total_amount: string; payment_memo: string;
 }
-
-export async function updateGiftPass(
-  id: string,
-  patch: { state: GiftPass["state"]; claimed_at?: string | null; claimed_by?: string | null }
-): Promise<GiftPass> {
-  const res = await fetch(new URL(`/gift-passes/${encodeURIComponent(id)}`, ORBIT_API_URL).toString(), {
-    method: "PATCH",
-    headers: merchantRequestHeaders(),
-    body: JSON.stringify(patch),
+export async function liveRequest<T>(path: string, body?: unknown, signal?: AbortSignal, merchant = true): Promise<T> {
+  const response = await fetch(new URL(path, ORBIT_API_URL).toString(), {
+    method: body === undefined ? "GET" : "POST", signal,
+    headers: merchant ? merchantRequestHeaders() : { "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  const data = await handleResponse<{ pass: ApiGiftPass }>(res, "Failed to update gift pass");
-  return mapApiGiftPass(data.pass);
+  return handleResponse<T>(response, "The request could not be completed");
+}
+export async function createGiftBatch(plan_id: string, months: number, quantity: number): Promise<GiftBatch> {
+  const body = await liveRequest<{ batch: GiftBatch }>("/gift-passes/create", { plan_id, months, quantity });
+  return body.batch;
+}
+export async function confirmGiftPayment(batch_id: string, tx_hash: string): Promise<GiftPass[]> {
+  const body = await liveRequest<{ passes: ApiGiftPass[] }>("/gift-passes/confirm-payment", { batch_id, tx_hash });
+  return body.passes.map(mapApiGiftPass);
+}
+export async function fetchMigrationCampaigns(signal?: AbortSignal): Promise<import("../components/dashboard/dashboard-types").PlanMigrationCampaign[]> {
+  const body = await liveRequest<{ campaigns: import("../components/dashboard/dashboard-types").PlanMigrationCampaign[] }>("/plan-migrations", undefined, signal);
+  return body.campaigns;
+}
+export async function persistMigrationCampaign(input: { legacy_plan_id: string; target_plan_id: string; sunset_at: string; discount_percent: number }) {
+  return liveRequest<{ campaign: import("../components/dashboard/dashboard-types").PlanMigrationCampaign }>("/plan-migrations", input);
 }
 
 export async function deleteGiftPass(id: string): Promise<void> {
