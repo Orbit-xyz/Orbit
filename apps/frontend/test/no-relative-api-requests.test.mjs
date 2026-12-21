@@ -14,7 +14,7 @@ function walk(dir) {
 }
 
 test('frontend source does not call relative /api/* endpoints', () => {
-  const srcRoot = path.resolve('apps/frontend/src');
+  const srcRoot = path.resolve('src');
   const files = walk(srcRoot);
   const offenders = [];
   const re = /fetch\(\s*["'`]\/api\//g;

@@ -45,7 +45,7 @@ export function I18nProvider({
         timeZone="UTC"
         // A key missing everywhere must never crash the UI; fall back to the key's last segment.
         onError={() => {}}
-        getMessageFallback={({ key }) => key.split(".").pop() ?? key}
+        getMessageFallback={({ key }: { key: string }) => key.split(".").pop() ?? key}
       >
         {children}
       </NextIntlClientProvider>

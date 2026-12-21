@@ -1,7 +1,7 @@
 import type { CustomDomain, DomainSslState, VanitySlug } from "@/components/dashboard/dashboard-types";
 import { hashString } from "@/lib/utils";
 
-export const CNAME_TARGET = "cname.orbit.network";
+export const CNAME_TARGET = "cname.orbit.app";
 export const ROOT_DOMAIN = "orbit.network";
 
 /** Number of DNS polls that must succeed before a certificate is issued. */
@@ -129,6 +129,11 @@ export const SSL_STATE_META: Record<
     label: "SSL active",
     className: "bg-emerald-50 text-emerald-700 border-emerald-200",
     dot: "bg-emerald-500",
+  },
+  verified: {
+    label: "DNS verified",
+    className: "bg-indigo-50 text-indigo-700 border-indigo-200",
+    dot: "bg-indigo-500",
   },
   issuing: {
     label: "Issuing certificate",

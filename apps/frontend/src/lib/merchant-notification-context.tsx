@@ -52,7 +52,7 @@ export function MerchantNotificationProvider({
   const [isLoading, setIsLoading] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [offset, setOffset] = useState(0);
-  const pollIntervalRef = useRef<NodeJS.Timeout>();
+  const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
   const loadNotifications = useCallback(async (reset = false) => {
     if (!user?.id) return;
@@ -63,9 +63,10 @@ export function MerchantNotificationProvider({
       const response = await notificationsApi.listNotifications(user.id, 50, currentOffset);
 
       if (response.success && response.data) {
-        setNotifications(reset ? response.data.notifications : (prev) => [
+        const nextNotifications = response.data.notifications;
+        setNotifications(reset ? nextNotifications : (prev) => [
           ...prev,
-          ...response.data.notifications,
+          ...nextNotifications,
         ]);
         setOffset(reset ? 50 : currentOffset + 50);
       }

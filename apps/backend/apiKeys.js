@@ -1,6 +1,12 @@
 const crypto = require('crypto');
 
 const API_KEY_ENVIRONMENTS = ['live', 'test'];
+const API_KEY_SCOPES = Object.freeze([
+    'pull:execute',
+    'plans:write',
+    'subscribers:read',
+    'webhooks:admin',
+]);
 // orb_<environment>_<32 random bytes as hex>
 const API_KEY_PATTERN = /^orb_(live|test)_([0-9a-f]{64})$/;
 // Number of secret hex characters kept in the stored prefix, e.g. orb_live_71c2
@@ -8,7 +14,7 @@ const PREFIX_SECRET_CHARS = 4;
 // last_used_at is only written when it is older than this, so every request is not a DB write
 const LAST_USED_WRITE_INTERVAL_MS = Number(process.env.API_KEY_LAST_USED_WRITE_INTERVAL_MS) || 60 * 1000;
 
-const API_KEY_SELECT = 'id, merchant_id, name, key_prefix, environment, rate_limit_tier, organization_member_wallet, organization_id, last_used_at, revoked_at, merchants(id, name, wallet_address)';
+const API_KEY_SELECT = 'id, merchant_id, name, key_prefix, environment, scopes, rate_limit_tier, organization_member_wallet, organization_id, last_used_at, revoked_at, merchants(id, name, wallet_address)';
 
 const hashApiKey = (secret) => crypto.createHash('sha256').update(secret).digest('hex');
 
@@ -32,15 +38,25 @@ const generateApiKey = (environment) => {
 
 // Inserts a key for a merchant. Returns { apiKey, secret }; only the hash is persisted.
 // A member key is bound to the member's wallet and organization (#486).
-const issueApiKey = async (supabase, { merchantId, name, environment, organizationMemberWallet = null, organizationId = null }) => {
+const issueApiKey = async (supabase, {
+    merchantId,
+    name,
+    environment,
+    scopes = null,
+    organizationMemberWallet = null,
+    organizationId = null,
+}) => {
     const { secret, prefix, hash } = generateApiKey(environment);
     const row = { merchant_id: merchantId, name, key_prefix: prefix, key_hash: hash, environment };
+    // null preserves the unrestricted behavior of legacy/bootstrap keys. An
+    // explicit array is enforced by authorizeMerchantRoute.
+    if (Array.isArray(scopes)) row.scopes = [...new Set(scopes)];
     if (organizationMemberWallet) row.organization_member_wallet = organizationMemberWallet;
     if (organizationId) row.organization_id = organizationId;
     const { data, error } = await supabase
         .from('api_keys')
         .insert([row])
-        .select('id, name, key_prefix, environment, organization_member_wallet, organization_id, created_at, last_used_at, revoked_at')
+        .select('id, name, key_prefix, environment, scopes, organization_member_wallet, organization_id, created_at, last_used_at, revoked_at')
         .single();
     if (error) return { error };
     return { apiKey: data, secret };
@@ -173,6 +189,7 @@ const requireApiKey = (getSupabase) => async (req, res, next) => {
             tier: keyRow.rate_limit_tier || 'free',
             member_wallet: keyRow.organization_member_wallet || keyRow.merchants.wallet_address,
             organization_id: keyRow.organization_id || null,
+            scopes: Array.isArray(keyRow.scopes) ? keyRow.scopes : null,
             role,
         };
         touchLastUsed(supabase, keyRow);
@@ -185,6 +202,7 @@ const requireApiKey = (getSupabase) => async (req, res, next) => {
 
 module.exports = {
     API_KEY_ENVIRONMENTS,
+    API_KEY_SCOPES,
     generateApiKey,
     hashApiKey,
     parseApiKey,

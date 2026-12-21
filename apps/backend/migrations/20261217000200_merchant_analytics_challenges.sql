@@ -1,5 +1,6 @@
 -- Issue #77. Requires the verified payment_transactions table from #76.
 -- Apply in a staging Supabase project after the #76 migration.
+-- migrate:up
 CREATE TABLE IF NOT EXISTS merchant_analytics_challenges (
     id UUID PRIMARY KEY,
     merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
@@ -71,3 +72,7 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
 $$;
 REVOKE ALL ON FUNCTION merchant_analytics_overview(UUID, TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION merchant_analytics_overview(UUID, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
+
+-- migrate:down
+DROP FUNCTION IF EXISTS merchant_analytics_overview(UUID, TIMESTAMPTZ, TIMESTAMPTZ);
+DROP TABLE IF EXISTS merchant_analytics_challenges;

@@ -8,8 +8,6 @@ import {
   Plus,
   Copy,
   Check,
-  Eye,
-  EyeOff,
   Trash2,
   Webhook,
   Send,
@@ -36,6 +34,9 @@ import { RegisterWebhookModal } from "../modals/register-webhook-modal";
 import { WebhookDeliveryDrawer } from "../drawers/webhook-delivery-drawer";
 import { DOCS_URL } from "@/lib/links";
 import {
+  createApiKey,
+  fetchApiKeys,
+  revokeApiKey,
   fetchWebhooks,
   createWebhook,
   deleteWebhook,
@@ -43,6 +44,7 @@ import {
   resendWebhookDelivery,
   sendTestWebhook,
 } from "@/lib/api";
+import { isDemoModeSession } from "@/lib/demo-mode";
 import {
   verifyWebhookSignature,
   generateSignedWebhookTestBundle,
@@ -178,10 +180,11 @@ export function DevelopersView() {
   const canManageKeys = can("manageKeys");
 
   // API Keys state
-  const [keys, setKeys] = useState<ApiKeyRecord[]>(INITIAL_KEYS);
+  const isDemoMode = isDemoModeSession(user?.id);
+  const [keys, setKeys] = useState<ApiKeyRecord[]>(() => (isDemoMode ? INITIAL_KEYS : []));
   const [isCreateKeyModalOpen, setIsCreateKeyModalOpen] = useState(false);
-  const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
-  const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
+  const [keysLoading, setKeysLoading] = useState(false);
+  const [keysError, setKeysError] = useState("");
 
   // Webhooks state
   const [webhooks, setWebhooks] = useState<WebhookEndpoint[]>(INITIAL_WEBHOOKS);
@@ -308,6 +311,43 @@ export function DevelopersView() {
   useEffect(() => {
     loadWebhooksData();
   }, [loadWebhooksData]);
+
+  const loadApiKeys = useCallback(async () => {
+    if (isDemoMode) return;
+    setKeysLoading(true);
+    setKeysError("");
+    try {
+      setKeys(await fetchApiKeys());
+    } catch (reason) {
+      setKeysError(reason instanceof Error ? reason.message : "Failed to load API keys");
+      setKeys([]);
+    } finally {
+      setKeysLoading(false);
+    }
+  }, [isDemoMode]);
+
+  useEffect(() => {
+    void loadApiKeys();
+  }, [loadApiKeys]);
+
+  const handleCreateApiKey = useCallback(async (input: Parameters<typeof createApiKey>[0]) => {
+    const created = await createApiKey(input);
+    setKeys((previous) => [created, ...previous]);
+    return created;
+  }, []);
+
+  const handleRevokeApiKey = async (id: string) => {
+    if (!isDemoMode) {
+      try {
+        await revokeApiKey(id);
+      } catch (reason) {
+        showNotification("error", reason instanceof Error ? reason.message : "Failed to revoke API key");
+        return;
+      }
+    }
+    setKeys((previous) => previous.filter((item) => item.id !== id));
+    showNotification("success", "API key revoked.");
+  };
 
   // Update sandbox payload on event change
   const handleEventChange = (evt: string) => {
@@ -564,7 +604,7 @@ export function DevelopersView() {
   };
 
   const curlSnippet = `curl -X POST https://api.orbit.network/v1/trigger-pull \\
-  -H "Authorization: Bearer ${keys[0]?.fullKeyPreview || "orb_live_..."}" \\
+  -H "Authorization: Bearer \${ORBIT_SECRET_KEY}" \\
   -H "Content-Type: application/json" \\
   -d '{
     "subscription_id": "sub_bob_9421",
@@ -690,9 +730,6 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
             </thead>
             <tbody className="divide-y divide-black/5 text-neutral-700">
               {keys.map((k) => {
-                const isRevealed = revealedKeys[k.id];
-                const displayKey = isRevealed ? k.fullKeyPreview : k.keyPrefix;
-
                 return (
                   <tr key={k.id} className="hover:bg-neutral-50/50 transition-colors">
                     <td className="py-3.5 px-4 font-semibold text-black">
@@ -703,30 +740,9 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
                     <td className="py-3.5 px-4">
                       <div className="flex items-center gap-2">
                         <span className="font-mono text-xs text-black font-medium bg-neutral-100 px-2 py-1 rounded border border-black/5">
-                          {displayKey}
+                          {k.keyPrefix}
                         </span>
-                        <button
-                          onClick={() => setRevealedKeys((prev) => ({ ...prev, [k.id]: !prev[k.id] }))}
-                          className="p-1 text-neutral-400 hover:text-black transition-colors"
-                          title={isRevealed ? "Hide key" : "Reveal key"}
-                        >
-                          {isRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
-                        </button>
-                        <button
-                          onClick={() => {
-                            navigator.clipboard.writeText(k.fullKeyPreview);
-                            setCopiedKeyId(k.id);
-                            setTimeout(() => setCopiedKeyId(null), 1800);
-                          }}
-                          className="p-1 text-neutral-400 hover:text-black transition-colors"
-                          title="Copy full key"
-                        >
-                          {copiedKeyId === k.id ? (
-                            <Check size={13} className="text-emerald-600" />
-                          ) : (
-                            <Copy size={13} />
-                          )}
-                        </button>
+                        <span className="text-[10px] text-neutral-400">Secret shown once at creation</span>
                       </div>
                     </td>
 
@@ -750,7 +766,7 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
 
                     <td className="py-3.5 px-4 text-right">
                       <button
-                        onClick={() => setKeys((prev) => prev.filter((item) => item.id !== k.id))}
+                        onClick={() => void handleRevokeApiKey(k.id)}
                         disabled={!canManageKeys}
                         className="p-1 text-neutral-400 hover:text-red-600 transition-colors disabled:opacity-30 disabled:hover:text-neutral-400 disabled:cursor-not-allowed"
                         title={canManageKeys ? t("keys.revoke") : t("keys.noPermissionGenerate")}
@@ -763,6 +779,9 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
               })}
             </tbody>
           </table>
+          {keysLoading && <p className="p-4 text-xs text-neutral-500">Loading API keys…</p>}
+          {!keysLoading && keysError && <p role="alert" className="p-4 text-xs text-red-700">{keysError}</p>}
+          {!keysLoading && !keysError && keys.length === 0 && <p className="p-4 text-xs text-neutral-500">No API keys yet. Create one to authenticate server-side requests.</p>}
         </div>
       </div>
 
@@ -1530,7 +1549,8 @@ print(f"Settled on Stellar: {pull.tx_hash}")`;
       <CreateApiKeyModal
         isOpen={isCreateKeyModalOpen}
         onClose={() => setIsCreateKeyModalOpen(false)}
-        onCreateKey={(newKey) => setKeys((prev) => [newKey, ...prev])}
+        onCreateKey={handleCreateApiKey}
+        demoMode={isDemoMode}
       />
 
       <RegisterWebhookModal

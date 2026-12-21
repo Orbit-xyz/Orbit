@@ -15,18 +15,6 @@ let key, supabase, queries, walletChallenges, sessions;
 beforeEach(() => {
   key = makeApiKey({ merchantId, walletAddress: wallet.publicKey() }); queries = []; walletChallenges = []; sessions = [];
   const merchantRow = { id: merchantId, name: 'Merchant', wallet_address: wallet.publicKey(), created_at: '2026-01-01T00:00:00.000Z' };
-  const session = await request(app).get('/auth/wallet/session')
-  .set('Authorization', `Bearer ${verified.body.token}`);
-expect(session.status).toBe(200);
-expect(session.body.user.id).toBe(merchantId);
-
-const signedOut = await request(app).post('/auth/wallet/signout')
-  .set('Authorization', `Bearer ${verified.body.token}`);
-expect(signedOut.status).toBe(204);
-
-const expiredSession = await request(app).get('/auth/wallet/session')
-  .set('Authorization', `Bearer ${verified.body.token}`);
-expect(expiredSession.status).toBe(401);
   supabase = { from: vi.fn((table) => {
     const query = { table, filters: [], action: 'select', payload: null }; queries.push(query);
     const chain = {};
@@ -43,8 +31,9 @@ expect(expiredSession.status).toBe(401);
       table === 'plans' ? [{ id: planId, merchant_id: merchantId, name: 'Pro', usdc_amount: '290000000', interval_seconds: 2592000 }] :
       table === 'subscriptions' ? [subId, '4a7f2e18-6c51-41b9-9cf3-90d1bf379b33'].map((id) => ({ id, plan_id: planId, status: 'past_due', customer_wallet_address: wallet.publicKey(), next_billing_date: '2026-11-01' })) : [];
     const matches = (row) => query.filters.every(([method, column, value]) => {
-      if (method === 'eq') return row[column] === value;
-      if (method === 'is') return row[column] === value;
+      if (method === 'eq') return column === 'plans.merchant_id' ? value === merchantId : row[column] === value;
+      if (method === 'is') return (row[column] ?? null) === value;
+      if (column === 'plans.merchant_id') return value === merchantId;
       if (method === 'gt') return new Date(row[column]).getTime() > new Date(value).getTime();
       if (method === 'lt') return new Date(row[column]).getTime() < new Date(value).getTime();
       if (method === 'in') return value.includes(row[column]);

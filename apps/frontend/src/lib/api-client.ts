@@ -67,8 +67,8 @@ export const giftPassesApi = {
     });
   },
 
-  async claim(code: string, walletAddress: string) {
-    return fetchApi('/api/gift-passes/claim', {
+  async claim(code: string, walletAddress: string): Promise<ApiResponse<{ pass?: unknown }>> {
+    return fetchApi<{ pass?: unknown }>('/api/gift-passes/claim', {
       method: 'POST',
       body: JSON.stringify({
         code,
@@ -95,15 +95,15 @@ export const giftPassesApi = {
 };
 
 export const notificationsApi = {
-  async listNotifications(merchantId: string, limit = 50, offset = 0, unreadOnly = false) {
-    return fetchApi(
+  async listNotifications(merchantId: string, limit = 50, offset = 0, unreadOnly = false): Promise<ApiResponse<{ notifications: import('./merchant-notification-context').MerchantNotification[] }>> {
+    return fetchApi<{ notifications: import('./merchant-notification-context').MerchantNotification[] }>(
       `/api/notifications?merchant_id=${merchantId}&limit=${limit}&offset=${offset}&unread_only=${unreadOnly}`,
       { method: 'GET' }
     );
   },
 
-  async getUnreadCount(merchantId: string) {
-    return fetchApi(`/api/notifications/unread-count?merchant_id=${merchantId}`, {
+  async getUnreadCount(merchantId: string): Promise<ApiResponse<{ unread_count: number }>> {
+    return fetchApi<{ unread_count: number }>(`/api/notifications/unread-count?merchant_id=${merchantId}`, {
       method: 'GET',
     });
   },

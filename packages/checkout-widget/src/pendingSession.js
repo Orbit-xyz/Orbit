@@ -16,6 +16,7 @@
 import { PendingTransactionError, pollTransaction as defaultPoll } from './soroban.js';
 
 export const PENDING_KEY = 'orbit:pending-transaction';
+export const PENDING_SUBSCRIPTION_KEY = 'orbit:pending-subscription';
 export const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // Written by earlier versions in sessionStorage; read once and moved
 const LEGACY_SESSION_KEY = 'orbit:pending-session';
@@ -43,8 +44,30 @@ export function savePendingTransaction(data, storage = storageOf('localStorage')
 export function clearPendingTransaction(storage = storageOf('localStorage')) {
   try {
     storage?.removeItem(PENDING_KEY);
+    storage?.removeItem(PENDING_SUBSCRIPTION_KEY);
   } catch {
     // ignore
+  }
+}
+
+/** Save non-secret data needed to finish /subscriptions after a vault confirms. */
+export function savePendingSubscription(context, storage = storageOf('localStorage')) {
+  try {
+    storage?.setItem(PENDING_SUBSCRIPTION_KEY, JSON.stringify({ ...context, savedAt: Date.now() }));
+  } catch {
+    // The live flow remains usable if storage is unavailable.
+  }
+}
+
+export function loadPendingSubscription(storage = storageOf('localStorage')) {
+  try {
+    const raw = storage?.getItem(PENDING_SUBSCRIPTION_KEY);
+    if (!raw) return null;
+    const context = JSON.parse(raw);
+    if (!context?.planId || !context?.customerWalletAddress || !context?.idempotencyKey) return null;
+    return context;
+  } catch {
+    return null;
   }
 }
 
@@ -75,8 +98,10 @@ export function loadPendingTransaction({
       clearPendingTransaction(storage);
       return null;
     }
+    const subscription = loadPendingSubscription(storage);
     return {
       ...data,
+      subscription: data.subscription || subscription || undefined,
       stage: data.stage || 'transaction',
       rpcUrl: data.rpcUrl || defaults.rpcUrl,
       networkPassphrase: data.networkPassphrase || defaults.networkPassphrase,
@@ -100,11 +125,12 @@ export async function resumePendingTransaction({
   onProgress,
   timeoutMs,
   wait,
+  clearOnConfirmed = true,
 } = {}) {
   if (!transaction) return { status: 'none', transaction: null };
   try {
     const result = await poll(createServer(transaction.rpcUrl), transaction.hash, { onProgress, timeoutMs, wait });
-    clearPendingTransaction(storage);
+    if (clearOnConfirmed) clearPendingTransaction(storage);
     return { status: 'confirmed', transaction, result };
   } catch (error) {
     if (error instanceof PendingTransactionError) return { status: 'pending', transaction };

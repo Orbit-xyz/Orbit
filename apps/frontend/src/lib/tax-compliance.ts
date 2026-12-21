@@ -87,7 +87,7 @@ export function saveTaxProfile(merchantId: string, profile: MerchantTaxProfile):
     businessLegalName: profile.businessLegalName.trim(),
     registeredEntityAddress: profile.registeredEntityAddress.trim(),
     country: profile.country.trim().toUpperCase(),
-    taxId: profile.taxId.trim(),
+    taxId: profile.taxId?.trim() || "",
     vatNumber: profile.vatNumber?.trim() || "",
     updatedAt: new Date().toISOString(),
   };

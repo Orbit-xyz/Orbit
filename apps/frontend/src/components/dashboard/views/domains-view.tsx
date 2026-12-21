@@ -20,14 +20,18 @@ import type { CustomDomain } from "../dashboard-types";
 import { useAuth } from "@/lib/auth-context";
 import {
   createMerchantDomain,
+  addMerchantDomainSlug,
+  deleteMerchantDomainSlug,
   deleteMerchantDomain,
+  fetchPlans,
   fetchMerchantDomains,
+  verifyMerchantDomain,
 } from "@/lib/api";
+import { isDemoModeSession } from "@/lib/demo-mode";
 import {
   CNAME_TARGET,
   SSL_STATE_META,
   SLUG_PLAN_OPTIONS,
-  advanceDomain,
   buildVanityUrl,
   createDomain,
   hostnameError,
@@ -81,7 +85,7 @@ function CopyField({ label, value }: { label: string; value: string }) {
 
 export function DomainsView() {
   const { user } = useAuth();
-  const storageKey = user?.id ? `orbit_domains:${user.id}` : null;
+  const isDemoMode = isDemoModeSession(user?.id);
 
   const [domains, setDomains] = useState<CustomDomain[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -91,10 +95,11 @@ export function DomainsView() {
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [slugDrafts, setSlugDrafts] = useState<Record<string, { slug: string; planId: string }>>({});
   const [slugErrors, setSlugErrors] = useState<Record<string, string>>({});
+  const [plans, setPlans] = useState<Array<{ id: string; name: string }>>(SLUG_PLAN_OPTIONS);
 
   // Load persisted domains from backend when authenticated, or demo localStorage otherwise.
   useEffect(() => {
-    if (!storageKey) {
+    if (isDemoMode) {
       try {
         const raw = localStorage.getItem("orbit_domains:demo");
         setDomains(raw ? (JSON.parse(raw) as CustomDomain[]) : SEED_DOMAINS);
@@ -115,34 +120,38 @@ export function DomainsView() {
       })
       .finally(() => setLoaded(true));
     return () => controller.abort();
-  }, [storageKey]);
+  }, [isDemoMode]);
 
   useEffect(() => {
-    if (!loaded || storageKey) return;
+    if (isDemoMode) return;
+    void fetchPlans().then((items) => setPlans(items.map((item) => ({ id: item.id, name: item.name })))).catch(() => setPlans([]));
+  }, [isDemoMode]);
+
+  useEffect(() => {
+    if (!loaded || !isDemoMode) return;
     try {
       localStorage.setItem("orbit_domains:demo", JSON.stringify(domains));
     } catch {
       // storage unavailable; keep in-memory state
     }
-  }, [domains, loaded, storageKey]);
+  }, [domains, loaded, isDemoMode]);
 
-  // Poll DNS verification for every domain that has not settled yet.
+  // Demo mode uses a local preview; authenticated domains are checked by the
+  // backend, which performs real DNS and certificate checks.
   useEffect(() => {
+    if (isDemoMode) {
+      const timer = setInterval(() => {
+        setDomains((previous) => previous.map((domain) => domain.sslState === "pending_dns" || domain.sslState === "issuing" ? { ...domain, lastCheckedAt: new Date().toISOString() } : domain));
+      }, 5000);
+      return () => clearInterval(timer);
+    }
     const timer = setInterval(() => {
-      setDomains((previous) => {
-        const hasPending = previous.some(
-          (domain) => domain.sslState === "pending_dns" || domain.sslState === "issuing"
-        );
-        if (!hasPending) return previous;
-        return previous.map((domain) =>
-          domain.sslState === "pending_dns" || domain.sslState === "issuing"
-            ? advanceDomain(domain)
-            : domain
-        );
+      domains.filter((domain) => domain.sslState === "pending_dns" || domain.sslState === "verified" || domain.sslState === "issuing").forEach((domain) => {
+        void verifyMerchantDomain(domain.id).then((updated) => setDomains((previous) => previous.map((item) => item.id === updated.id ? updated : item))).catch(() => undefined);
       });
-    }, 5000);
+    }, 10000);
     return () => clearInterval(timer);
-  }, []);
+  }, [domains, isDemoMode]);
 
   const stats = useMemo(() => {
     const active = domains.filter((domain) => domain.sslState === "active").length;
@@ -162,7 +171,7 @@ export function DomainsView() {
       setHostError("That domain is already registered.");
       return;
     }
-    if (storageKey) {
+    if (!isDemoMode) {
       try {
         const created = await createMerchantDomain(clean);
         setDomains((previous) => [created, ...previous]);
@@ -178,14 +187,23 @@ export function DomainsView() {
     setShowForm(false);
   };
 
-  const verifyNow = useCallback((id: string) => {
+  const verifyNow = useCallback(async (id: string) => {
     setCheckingId(id);
-    setDomains((previous) => previous.map((domain) => (domain.id === id ? advanceDomain(domain) : domain)));
-    setTimeout(() => setCheckingId(null), 700);
-  }, []);
+    if (isDemoMode) {
+      setDomains((previous) => previous.map((domain) => (domain.id === id ? { ...domain, sslState: "active", verificationChecks: 3, lastCheckedAt: new Date().toISOString() } : domain)));
+    } else {
+      try {
+        const updated = await verifyMerchantDomain(id);
+        setDomains((previous) => previous.map((domain) => domain.id === id ? updated : domain));
+      } catch (reason) {
+        setHostError(reason instanceof Error ? reason.message : "Domain verification failed");
+      }
+    }
+    setCheckingId(null);
+  }, [isDemoMode]);
 
   const removeDomain = async (id: string) => {
-    if (storageKey) {
+    if (!isDemoMode) {
       try {
         await deleteMerchantDomain(id);
       } catch {
@@ -195,39 +213,41 @@ export function DomainsView() {
     setDomains((previous) => previous.filter((domain) => domain.id !== id));
   };
 
-  const addSlug = (domain: CustomDomain) => {
-    const draft = slugDrafts[domain.id] ?? { slug: "", planId: SLUG_PLAN_OPTIONS[0].id };
+  const addSlug = async (domain: CustomDomain) => {
+    const draft = slugDrafts[domain.id] ?? { slug: "", planId: plans[0]?.id || "" };
     const error = slugError(draft.slug, domain.vanitySlugs);
     if (error) {
       setSlugErrors((previous) => ({ ...previous, [domain.id]: error }));
       return;
     }
-    const plan = SLUG_PLAN_OPTIONS.find((option) => option.id === draft.planId) ?? SLUG_PLAN_OPTIONS[0];
+    const plan = plans.find((option) => option.id === draft.planId);
+    if (!plan) {
+      setSlugErrors((previous) => ({ ...previous, [domain.id]: "Choose one of your active plans." }));
+      return;
+    }
     const slug = draft.slug.trim().toLowerCase().replace(/^\/+/, "");
-    setDomains((previous) =>
-      previous.map((item) =>
-        item.id === domain.id
-          ? {
-              ...item,
-              vanitySlugs: [
-                ...item.vanitySlugs,
-                {
-                  id: `slug_${Math.random().toString(36).slice(2, 9)}`,
-                  slug,
-                  planId: plan.id,
-                  planName: plan.name,
-                  createdAt: new Date().toISOString(),
-                },
-              ],
-            }
-          : item
-      )
-    );
+    if (!isDemoMode) {
+      try {
+        const result = await addMerchantDomainSlug(domain.id, { slug, plan_id: plan.id });
+        setDomains((previous) => previous.map((item) => item.id === domain.id ? result.domain : item));
+      } catch (reason) {
+        setSlugErrors((previous) => ({ ...previous, [domain.id]: reason instanceof Error ? reason.message : "Failed to add slug" }));
+        return;
+      }
+    } else {
+      setDomains((previous) => previous.map((item) => item.id === domain.id ? { ...item, vanitySlugs: [...item.vanitySlugs, { id: `slug_${Math.random().toString(36).slice(2, 9)}`, slug, planId: plan.id, planName: plan.name, createdAt: new Date().toISOString() }] } : item));
+    }
     setSlugDrafts((previous) => ({ ...previous, [domain.id]: { slug: "", planId: draft.planId } }));
     setSlugErrors((previous) => ({ ...previous, [domain.id]: "" }));
   };
 
-  const removeSlug = (domainId: string, slugId: string) => {
+  const removeSlug = async (domainId: string, slugId: string) => {
+    if (!isDemoMode) {
+      try { await deleteMerchantDomainSlug(domainId, slugId); } catch (reason) {
+        setSlugErrors((previous) => ({ ...previous, [domainId]: reason instanceof Error ? reason.message : "Failed to remove slug" }));
+        return;
+      }
+    }
     setDomains((previous) =>
       previous.map((domain) =>
         domain.id === domainId
@@ -331,7 +351,7 @@ export function DomainsView() {
         <div className="space-y-4">
           {domains.map((domain) => {
             const meta = SSL_STATE_META[domain.sslState];
-            const draft = slugDrafts[domain.id] ?? { slug: "", planId: SLUG_PLAN_OPTIONS[0].id };
+            const draft = slugDrafts[domain.id] ?? { slug: "", planId: plans[0]?.id || "" };
             return (
               <div key={domain.id} className="rounded-xl border border-black/10 bg-white shadow-xs overflow-hidden">
                 <div className="p-5 space-y-4">
@@ -441,9 +461,9 @@ export function DomainsView() {
                         }
                         className="rounded-lg border border-black/10 px-3 py-2 text-xs text-black bg-white focus:outline-hidden focus:ring-1 focus:ring-black"
                       >
-                        {SLUG_PLAN_OPTIONS.map((plan) => (
+                        {plans.map((plan) => (
                           <option key={plan.id} value={plan.id}>
-                            {plan.name} · {plan.amount} USDC
+                            {plan.name}
                           </option>
                         ))}
                       </select>

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import { Keypair, StrKey, Account, Networks, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Keypair, StrKey, Account, Networks, TransactionBuilder, xdr, nativeToScVal } from '@stellar/stellar-sdk';
 import app from '../index.js';
 import { makeApiKey, makeWalletProof } from './helpers.js';
 import {
@@ -26,6 +26,11 @@ const validMerchantId = '7f8b9a10-b2c3-4d5e-a6f7-112233445566';
 const validPlanId = 'e0b8e99b-5136-4d1d-9351-91a5db4fb056';
 const validSubscriptionId = '4a7f2e18-6c51-41b9-9cf3-90d1bf379b32';
 const validStellarAddress = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+
+const vaultScVal = (amount) => xdr.ScVal.scvMap([
+  new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('amount_per_interval'), val: nativeToScVal(BigInt(amount), { type: 'i128' }) }),
+  new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('interval_seconds'), val: nativeToScVal(2592000n, { type: 'u64' }) }),
+]);
 
 // CoinGecko reports fiat per USDC; the oracle stores the inverse
 const feedBody = { 'usd-coin': { usd: 0.98, eur: 0.92 } };
@@ -787,6 +792,13 @@ describe('route: POST /trigger-pull (oracle pricing)', () => {
     mockServer = {
       getAccount: vi.fn().mockResolvedValue(new Account(merchantKeypair.publicKey(), '1')),
       prepareTransaction: vi.fn().mockImplementation(async (tx) => tx),
+      simulateTransaction: vi.fn().mockImplementation(async () => {
+        const current = supabase.singles.subscriptions;
+        const amount = current?.plans?.currency === 'USD'
+          ? Math.round(Number(current.plans.price_amount) * Number(current.quoted_rate || 1) * 10 ** USDC_DECIMALS)
+          : Number(current?.plans?.usdc_amount || 0);
+        return { result: { retval: vaultScVal(amount) } };
+      }),
     };
 
     app.locals.supabase = supabase;
@@ -933,6 +945,13 @@ describe('route: POST /submit-pull (settled amount webhook)', () => {
     mockServer = {
       getAccount: vi.fn().mockResolvedValue(new Account(merchantKeypair.publicKey(), '1')),
       prepareTransaction: vi.fn().mockImplementation(async (tx) => tx),
+      simulateTransaction: vi.fn().mockImplementation(async () => {
+        const current = supabase.singles.subscriptions;
+        const amount = current?.plans?.currency === 'USD'
+          ? Math.round(Number(current.plans.price_amount) * Number(current.quoted_rate || 1) * 10 ** USDC_DECIMALS)
+          : Number(current?.plans?.usdc_amount || 0);
+        return { result: { retval: vaultScVal(amount) } };
+      }),
       sendTransaction: vi.fn().mockResolvedValue({ status: 'PENDING', hash: 'deadbeef' }),
       getTransaction: vi.fn().mockResolvedValue({ status: 'SUCCESS' }),
     };

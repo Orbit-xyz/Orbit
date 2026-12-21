@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   X,
   ExternalLink,
@@ -26,6 +26,7 @@ import {
 } from "@/lib/api";
 import { cancelSubscriptionOnChain } from "@/lib/merchant-cancellation";
 import { refundSubscriptionOnChain, unitsToUsdc } from "@/lib/merchant-refund";
+import { isDemoModeSession } from "@/lib/demo-mode";
 
 interface CustomerDetailDrawerProps {
   isOpen: boolean;
@@ -46,6 +47,8 @@ export function CustomerDetailDrawer({
 }: CustomerDetailDrawerProps) {
   const [timeline, setTimeline] = useState<PaymentTimelineEvent[]>([]);
   const [isLoadingTimeline, setIsLoadingTimeline] = useState(false);
+  const [timelineError, setTimelineError] = useState("");
+  const timelineRequest = useRef(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Action states
@@ -64,12 +67,23 @@ export function CustomerDetailDrawer({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const loadTimeline = useCallback(async (subId: string) => {
+    const requestId = ++timelineRequest.current;
+    const controller = new AbortController();
     setIsLoadingTimeline(true);
+    setTimelineError("");
+    setTimeline([]);
     try {
-      const res = await fetchSubscriptionTimeline(subId);
+      const res = await fetchSubscriptionTimeline(subId, controller.signal);
+      if (requestId !== timelineRequest.current) return;
       setTimeline(res.timeline || []);
-    } catch {
-      // Fallback timeline mock if running in demo mode or local mock
+    } catch (reason) {
+      if (requestId !== timelineRequest.current || (reason instanceof Error && reason.name === "AbortError")) return;
+      if (!isDemoModeSession()) {
+        setTimeline([]);
+        setTimelineError(reason instanceof Error ? reason.message : "Could not load payment history");
+        return;
+      }
+      // Demo mode may use the sample timeline; production errors never do.
       const mockEvents: PaymentTimelineEvent[] = [
         {
           id: `evt-1-${subId}`,
@@ -112,7 +126,7 @@ export function CustomerDetailDrawer({
 
       setTimeline(mockEvents);
     } finally {
-      setIsLoadingTimeline(false);
+      if (requestId === timelineRequest.current) setIsLoadingTimeline(false);
     }
   }, [subscriber?.amount, subscriber?.joinedDate, subscriber?.planName, subscriber?.status]);
 
@@ -123,9 +137,13 @@ export function CustomerDetailDrawer({
       setShowCancelConfirm(false);
       setActionSuccess(null);
       setActionError(null);
+      setTimelineError("");
       setRecoveryLink(subscriber.recoveryLink || null);
       loadTimeline(subscriber.id);
     }
+    return () => {
+      timelineRequest.current += 1;
+    };
   }, [isOpen, subscriber, loadTimeline]);
 
   if (!isOpen || !subscriber) return null;
@@ -588,6 +606,13 @@ export function CustomerDetailDrawer({
               <div className="py-12 flex flex-col items-center justify-center text-center">
                 <RotateCw size={18} className="animate-spin text-neutral-400 mb-2" />
                 <span className="text-xs text-neutral-500">Loading audit history...</span>
+              </div>
+            ) : timelineError ? (
+              <div role="alert" className="p-5 text-center rounded-xl border border-red-200 bg-red-50 text-red-800 text-xs space-y-3">
+                <p>{timelineError}</p>
+                <button onClick={() => loadTimeline(subscriber.id)} className="button button-secondary text-xs h-8 px-3 inline-flex items-center gap-1.5">
+                  <RefreshCw size={11} /> Retry
+                </button>
               </div>
             ) : timeline.length > 0 ? (
               <div className="relative pl-6 space-y-6 before:absolute before:left-2.5 before:top-2 before:bottom-2 before:w-0.5 before:bg-black/10">

@@ -157,6 +157,17 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
   const [executedSuccess, setExecutedSuccess] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  if (!proposal) {
+    return (
+      <div className="min-h-screen bg-neutral-950 p-10 text-white">
+        <div className="mx-auto max-w-xl rounded-xl border border-neutral-800 bg-neutral-900 p-8 text-center">
+          <h1 className="text-xl font-semibold">{proposalLoading ? "Loading proposal…" : proposalNotFound ? "Proposal not found" : "Could not load proposal"}</h1>
+          {proposalError && <p className="mt-3 text-sm text-red-300">{proposalError}</p>}
+        </div>
+      </div>
+    );
+  }
+
   const signedCount = proposal.signers.filter((s) => s.signed).length;
   const thresholdMet = signedCount >= proposal.threshold;
   const percent = Math.min(100, Math.round((signedCount / proposal.threshold) * 100));
@@ -210,6 +221,7 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
       const nowStr = new Date().toUTCString();
 
       setProposal((prev) => {
+        if (!prev) return prev;
         const updatedSigners = prev.signers.map((s) => {
           if (s.address === connection.address || (!s.signed && s.role.includes("Signer #3"))) {
             return {
@@ -246,12 +258,12 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
       const settlementHash = "7f9a1b3c5d7e9f1a3b5c7d9e1f3a5b7c9d1e3f4f7e2a9b1c8d3e5f7a1b3c5d7e";
       const settledTime = new Date().toUTCString();
 
-      setProposal((prev) => ({
+      setProposal((prev) => prev ? {
         ...prev,
         status: "settled",
         settlementTxHash: settlementHash,
         settledAt: settledTime,
-      }));
+      } : prev);
 
       setIsExecuting(false);
       setExecutedSuccess(

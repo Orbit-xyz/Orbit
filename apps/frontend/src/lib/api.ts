@@ -4,12 +4,13 @@ import {
   WebhookEndpoint,
   WebhookDeliveryLog,
   PaymentTimelineEvent,
+  ApiKeyRecord,
 } from "@/components/dashboard/dashboard-types";
 import { fromRawUsdc } from "@/lib/usdc";
 import type { ApiPaymentLink, ApiPaymentLinkPlan } from "@/lib/payment-links";
 import type { ApiOrganizationMember } from "@/lib/team-roles";
 import type { CustomDomain, GiftPass } from "@/components/dashboard/dashboard-types";
-import type { ContractorTaxRecord, MerchantTaxProfile } from "@/lib/tax-compliance";
+import type { ContractorTaxRecord, MerchantTaxProfile, SettledBatchDisbursement } from "@/lib/tax-compliance";
 
 export const ORBIT_API_URL =
   process.env.NEXT_PUBLIC_ORBIT_API_URL || "http://localhost:3001";
@@ -22,6 +23,103 @@ export function setMerchantSessionToken(token: string) { merchantSessionToken = 
 export function merchantRequestHeaders(): Record<string, string> {
   const credential = merchantSessionToken || merchantApiKey;
   return { "Content-Type": "application/json", ...(credential ? { Authorization: `Bearer ${credential}` } : {}) };
+}
+
+export const API_KEY_SCOPES = [
+  "pull:execute",
+  "plans:write",
+  "subscribers:read",
+  "webhooks:admin",
+] as const;
+export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
+
+interface ApiKeyRow {
+  id: string;
+  name: string;
+  key_prefix: string;
+  environment: "test" | "live";
+  scopes?: string[] | null;
+  last_used_at?: string | null;
+  created_at: string;
+}
+
+function formatLastUsed(value?: string | null): string {
+  if (!value) return "Never";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Never";
+  return date.toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
+}
+
+function mapApiKey(row: ApiKeyRow, secret = ""): ApiKeyRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    keyPrefix: row.key_prefix,
+    fullKeyPreview: secret,
+    environment: row.environment,
+    scopes: row.scopes || [],
+    lastUsed: formatLastUsed(row.last_used_at),
+    createdAt: row.created_at,
+  };
+}
+
+export async function fetchApiKeys(signal?: AbortSignal): Promise<ApiKeyRecord[]> {
+  const response = await fetch(new URL("/api-keys", ORBIT_API_URL), {
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ api_keys?: ApiKeyRow[] }>(response, "Failed to load API keys");
+  return (data.api_keys || []).map((row) => mapApiKey(row));
+}
+
+export async function createApiKey(input: {
+  name: string;
+  environment: "test" | "live";
+  scopes: ApiKeyScope[];
+}): Promise<ApiKeyRecord> {
+  const response = await fetch(new URL("/api-keys", ORBIT_API_URL), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleResponse<{ api_key: ApiKeyRow; secret: string }>(response, "Failed to create API key");
+  return mapApiKey(data.api_key, data.secret);
+}
+
+export async function revokeApiKey(id: string): Promise<void> {
+  const response = await fetch(new URL(`/api-keys/${encodeURIComponent(id)}`, ORBIT_API_URL), {
+    method: "DELETE",
+    headers: merchantRequestHeaders(),
+  });
+  await handleResponse(response, "Failed to revoke API key");
+}
+
+export async function fetchPayrollProposal<T>(id: string): Promise<T | null> {
+  const response = await fetch(new URL(`/payroll/proposals/${encodeURIComponent(id)}`, ORBIT_API_URL), {
+    headers: merchantRequestHeaders(),
+  });
+  if (response.status === 404) return null;
+  return handleResponse<T>(response, "Failed to load payroll proposal");
+}
+
+export async function submitVaultLifecycleAction(
+  action: "pause" | "resume" | "cancel",
+  input: { walletAddress: string; merchantId: string }
+): Promise<{ txHash?: string }> {
+  const response = await fetch(new URL("/vault/lifecycle", ORBIT_API_URL), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify({ action, wallet_address: input.walletAddress, merchant_id: input.merchantId }),
+  });
+  return handleResponse(response, "Failed to update vault lifecycle");
+}
+
+export async function fetchSettledDisbursements(year: number): Promise<SettledBatchDisbursement[]> {
+  const response = await fetch(new URL(`/payroll/disbursements/settled?year=${year}`, ORBIT_API_URL), {
+    headers: merchantRequestHeaders(),
+  });
+  const data = await handleResponse<{ disbursements?: SettledBatchDisbursement[] }>(response, "Failed to load settled disbursements");
+  return data.disbursements || [];
 }
 
 export interface WalletAuthUser {
@@ -325,11 +423,13 @@ export async function sendBalanceReminder(subscriptionId: string): Promise<Balan
  * Fetches the chronological payment and audit timeline for a subscription.
  */
 export async function fetchSubscriptionTimeline(
-  subscriptionId: string
+  subscriptionId: string,
+  signal?: AbortSignal
 ): Promise<{ timeline: PaymentTimelineEvent[]; subscription: ApiSubscriptionItem }> {
   const url = new URL(`/subscriptions/${subscriptionId}/timeline`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     headers: merchantRequestHeaders(),
+    signal,
   });
   return handleResponse(res, "Failed to fetch subscription timeline");
 }
@@ -899,9 +999,12 @@ export interface ApiMerchantDomain {
   merchant_id: string;
   domain: string;
   verification_status: CustomDomain["sslState"];
+  certificate_status?: "active" | "pending" | "error";
   verification_token: string;
   cname_target?: string;
   vanity_slugs?: CustomDomain["vanitySlugs"];
+  last_checked_at?: string | null;
+  last_error?: string | null;
   created_at: string;
 }
 
@@ -917,7 +1020,8 @@ export function mapApiDomain(row: ApiMerchantDomain): CustomDomain {
     verificationChecks: row.verification_status === "active" ? 3 : 0,
     vanitySlugs: Array.isArray(row.vanity_slugs) ? row.vanity_slugs : [],
     createdAt: row.created_at,
-    lastCheckedAt: row.created_at,
+    lastCheckedAt: row.last_checked_at || row.created_at,
+    error: row.last_error || undefined,
   };
 }
 
@@ -945,6 +1049,36 @@ export async function createMerchantDomain(domain: string): Promise<CustomDomain
     "Failed to add domain"
   );
   return mapApiDomain(data.domain);
+}
+
+export async function verifyMerchantDomain(id: string): Promise<CustomDomain> {
+  const res = await fetch(new URL(`/domains/${encodeURIComponent(id)}/verify`, ORBIT_API_URL).toString(), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+  });
+  const data = await handleResponse<{ domain: ApiMerchantDomain }>(res, "Failed to verify domain");
+  return mapApiDomain(data.domain);
+}
+
+export async function addMerchantDomainSlug(
+  domainId: string,
+  input: { slug: string; plan_id: string }
+): Promise<{ slug: CustomDomain["vanitySlugs"][number]; domain: CustomDomain }> {
+  const res = await fetch(new URL(`/domains/${encodeURIComponent(domainId)}/slugs`, ORBIT_API_URL).toString(), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleResponse<{ slug: CustomDomain["vanitySlugs"][number]; domain: ApiMerchantDomain }>(res, "Failed to add payment slug");
+  return { slug: data.slug, domain: mapApiDomain(data.domain) };
+}
+
+export async function deleteMerchantDomainSlug(domainId: string, slugId: string): Promise<void> {
+  const res = await fetch(new URL(`/domains/${encodeURIComponent(domainId)}/slugs/${encodeURIComponent(slugId)}`, ORBIT_API_URL).toString(), {
+    method: "DELETE",
+    headers: merchantRequestHeaders(),
+  });
+  await handleResponse(res, "Failed to remove payment slug");
 }
 
 export async function deleteMerchantDomain(id: string): Promise<void> {
