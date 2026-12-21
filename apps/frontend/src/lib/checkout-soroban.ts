@@ -1,6 +1,7 @@
-import { signTransaction } from "@stellar/freighter-api";
-import { Address, BASE_FEE, Contract, TransactionBuilder, nativeToScVal, rpc } from "@stellar/stellar-sdk";
-import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
+import { connectFreighter } from "@/lib/freighter";
+import { getNetwork, signTransaction } from "@stellar/freighter-api";
+import { Address, BASE_FEE, Contract, TransactionBuilder, nativeToScVal, scValToNative, rpc } from "@stellar/stellar-sdk";
+import { STELLAR_NETWORK, STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
 export const CHECKOUT_NETWORK = STELLAR_NETWORK_PASSPHRASE;
 export const CHECKOUT_RPC = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
@@ -61,4 +62,27 @@ export async function createCheckoutVault(input: { address: string; merchant: st
     .setTimeout(60).build();
   const vaultHash = await submit(server, vault, input.address);
   return { approvalHash, vaultHash };
+}
+
+export async function vaultLifecycle(action: "pause" | "resume" | "cancel" | "read", input: { subscriber: string; merchant: string; contractId?: string }) {
+  const contractId = input.contractId || process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID;
+  if (!contractId) throw new Error("Vault contract is not configured.");
+  const server = new rpc.Server(CHECKOUT_RPC);
+  const account = await server.getAccount(input.subscriber);
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: CHECKOUT_NETWORK })
+    .addOperation(new Contract(contractId).call(action === "read" ? "get_vault" : `${action}_vault`, Address.fromString(input.subscriber).toScVal(), Address.fromString(input.merchant).toScVal()))
+    .setTimeout(60).build();
+  if (action === "read") {
+    const result = await server.simulateTransaction(tx);
+    if (!rpc.Api.isSimulationSuccess(result) || !result.result) throw new Error("Unable to read vault status.");
+    const vault = scValToNative(result.result.retval);
+    if (!vault || typeof vault.is_paused !== "boolean") throw new Error("Vault not found for these wallets.");
+    return { paused: Boolean(vault.is_paused) };
+  }
+  const wallet = await connectFreighter();
+  if (!wallet.ok) throw new Error(wallet.error);
+  if (wallet.address !== input.subscriber) throw new Error("Connect the subscriber wallet before changing the vault.");
+  const network = await getNetwork();
+  if (network.error || !network.network || network.network.toUpperCase() !== STELLAR_NETWORK) throw new Error(`Switch Freighter to ${STELLAR_NETWORK} before changing the vault.`);
+  return { txHash: await submit(server, tx, input.subscriber) };
 }

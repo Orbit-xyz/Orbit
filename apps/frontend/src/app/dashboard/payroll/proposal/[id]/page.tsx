@@ -17,10 +17,37 @@ import {
   Lock,
 } from "lucide-react";
 import { connectFreighter } from "@/lib/freighter";
-import { signMessage } from "@stellar/freighter-api";
+import { Address, TransactionBuilder, scValToNative } from "@stellar/stellar-sdk";
+import { getNetwork, signTransaction } from "@stellar/freighter-api";
+import { fetchMultisigProposals, submitMultisigSignature, broadcastMultisigProposal, type ApiMultisigProposal } from "@/lib/api";
+import { STELLAR_NETWORK, STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 import { useAuth } from "@/lib/auth-context";
 import { PayrollRecipient } from "@/components/dashboard/dashboard-types";
 import { MultiSigProposal } from "@/components/dashboard/views/payroll-view";
+
+function decodePayroll(envelope: string, settled: boolean) {
+  const tx = TransactionBuilder.fromXDR(envelope, STELLAR_NETWORK_PASSPHRASE);
+  const inner = "innerTransaction" in tx ? tx.innerTransaction : tx;
+  if (inner.operations.length !== 1) throw new Error("Proposal must contain exactly one payroll operation.");
+  for (const op of inner.operations) {
+    if (op.type !== "invokeHostFunction" || op.func.switch().name !== "hostFunctionTypeInvokeContract") continue;
+    const call = op.func.invokeContract();
+    if (call.functionName().toString() !== "batch_disburse") continue;
+    const expectedContract = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID;
+    if (!expectedContract || Address.fromScAddress(call.contractAddress()).toString() !== expectedContract) {
+      throw new Error("Payroll contract does not match the configured Orbit contract.");
+    }
+    const [sender, token, splits] = call.args().map(arg => scValToNative(arg));
+    if (typeof sender !== "string" || typeof token !== "string" || !Array.isArray(splits)) throw new Error("Invalid payroll transaction arguments");
+    const recipients: PayrollRecipient[] = splits.map((split, index) => {
+      if (split.token !== token) throw new Error("Mixed-token payroll proposals require per-token review.");
+      if (typeof split.recipient !== "string" || !["bigint", "number"].includes(typeof split.amount)) throw new Error("Invalid payroll recipient");
+      return { id: String(index), name: split.recipient, role: "Recipient", walletAddress: split.recipient, amount: Number(split.amount) / 1e7, network: "stellar-testnet", status: settled ? "disbursed" : "ready" };
+    });
+    return { creator: sender, tokenContract: token, tokenSymbol: token === process.env.NEXT_PUBLIC_USDC_CONTRACT_ID ? "USDC" : "Token", recipients };
+  }
+  throw new Error("Proposal does not contain a supported payroll disbursement.");
+}
 
 const SAMPLE_RECIPIENTS: PayrollRecipient[] = [
   {
@@ -71,7 +98,7 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
   const { user } = useAuth();
 
   const isDemo =
-    process.env.NEXT_PUBLIC_DEMO_MODE === "true" || !user?.id;
+    process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 
   const [proposal, setProposal] = useState<MultiSigProposal | null>(() =>
     isDemo
@@ -115,6 +142,7 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
         }
       : null
   );
+  const [liveProposal, setLiveProposal] = useState<ApiMultisigProposal | null>(null);
   const [proposalLoading, setProposalLoading] = useState(!isDemo);
   const [proposalNotFound, setProposalNotFound] = useState(false);
   const [proposalError, setProposalError] = useState<string | null>(null);
@@ -122,18 +150,22 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
   useEffect(() => {
     if (isDemo) return;
     let cancelled = false;
+    setProposal(null);
+    setLiveProposal(null);
     setProposalLoading(true);
     setProposalError(null);
     setProposalNotFound(false);
-    import("@/lib/api")
-      .then(({ fetchPayrollProposal }) => fetchPayrollProposal<MultiSigProposal>(proposalId))
+    if (!user?.id) { setProposal(null); setProposalLoading(false); setProposalError("Sign in to access this proposal."); return; }
+    fetchMultisigProposals().then(rows => rows.find(row => row.id === proposalId))
       .then((loaded) => {
         if (cancelled) return;
         if (!loaded) {
           setProposal(null);
           setProposalNotFound(true);
         } else {
-          setProposal(loaded);
+          const details = decodePayroll(loaded.unsigned_envelope_xdr, loaded.status === "broadcast");
+          setLiveProposal(loaded);
+          setProposal({ id: loaded.id, title: loaded.title, ...details, threshold: loaded.threshold, totalSigners: loaded.signers.length, createdAt: loaded.created_at, status: loaded.status === "broadcast" ? "settled" : loaded.status === "ready" || loaded.status === "pending" ? "ready_to_execute" : "pending_signatures", settlementTxHash: loaded.tx_hash || undefined, signers: loaded.signers.map(signer => ({ address: signer.wallet_address, name: signer.wallet_address, role: `Weight ${signer.weight}`, signed: Boolean(loaded.signatures?.some(sig => sig.wallet_address === signer.wallet_address)), timestamp: loaded.signatures?.find(sig => sig.wallet_address === signer.wallet_address)?.created_at })) });
         }
       })
       .catch((err) => {
@@ -149,7 +181,7 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
     return () => {
       cancelled = true;
     };
-  }, [isDemo, proposalId]);
+  }, [isDemo, proposalId, user?.id, user?.walletAddress]);
 
   const [isSigning, setIsSigning] = useState(false);
   const [signError, setSignError] = useState("");
@@ -168,7 +200,7 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
     );
   }
 
-  const signedCount = proposal.signers.filter((s) => s.signed).length;
+  const signedCount = isDemo ? proposal.signers.filter((s) => s.signed).length : liveProposal?.collected_weight ?? 0;
   const thresholdMet = signedCount >= proposal.threshold;
   const percent = Math.min(100, Math.round((signedCount / proposal.threshold) * 100));
   const remaining = Math.max(0, proposal.threshold - signedCount);
@@ -178,13 +210,13 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
   const isAuthorizedSigner = Boolean(
     connectedAddr &&
       proposal.signers.some(
-        (s) => s.address.toLowerCase() === connectedAddr.toLowerCase() || s.role.includes("Signer #3")
+        (s) => s.address.toLowerCase() === connectedAddr.toLowerCase() || (isDemo && s.role.includes("Signer #3"))
       )
   );
   const currentSigner = proposal.signers.find(
     (s) =>
       connectedAddr &&
-      (s.address.toLowerCase() === connectedAddr.toLowerCase() || s.role.includes("Signer #3"))
+      (s.address.toLowerCase() === connectedAddr.toLowerCase() || (isDemo && s.role.includes("Signer #3")))
   );
   const hasSigned = Boolean(currentSigner?.signed);
 
@@ -209,11 +241,15 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
         throw new Error(connection.error);
       }
 
-      const msg = `Orbit Multi-Sig Authorization: Batch Disbursement ${proposal.id} on Stellar Soroban`;
-      try {
-        await signMessage(msg, { address: connection.address });
-      } catch {
-        // Mock fallback in sandbox/testing
+      if (!isDemo) {
+        if (!liveProposal || !liveProposal.signers.some(s => s.wallet_address === connection.address)) throw new Error("Wallet is not an authorized signer");
+        const network = await getNetwork();
+        if (network.error || !network.network || network.network.toUpperCase() !== STELLAR_NETWORK) throw new Error(`Switch Freighter to ${STELLAR_NETWORK} before signing.`);
+        const signed = await signTransaction(liveProposal.unsigned_envelope_xdr, { address: connection.address, networkPassphrase: STELLAR_NETWORK_PASSPHRASE });
+        if (signed.error || !signed.signedTxXdr) throw new Error(signed.error?.message || "Wallet signing rejected");
+        await submitMultisigSignature(proposal.id, signed.signedTxXdr);
+        window.location.reload();
+        return;
       }
 
       const genSig = `SIG_ED25519_${connection.address.slice(0, 8)}_${Date.now()}`;
@@ -249,11 +285,20 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
     }
   };
 
-  const handleBroadcast = () => {
-    if (!thresholdMet) return;
+  const handleBroadcast = async () => {
+    if (!thresholdMet || (!isDemo && !["ready", "pending"].includes(liveProposal?.status || ""))) return;
     setIsExecuting(true);
     setExecutedSuccess(null);
 
+    if (!isDemo) {
+      try {
+        const result = await broadcastMultisigProposal(proposal.id);
+        if (result.status === "broadcast") window.location.reload();
+        else setSignError(`Transaction pending confirmation: ${result.tx_hash}. Retry to check status.`);
+      } catch (err) { setSignError(err instanceof Error ? err.message : "Broadcast failed"); }
+      finally { setIsExecuting(false); }
+      return;
+    }
     setTimeout(() => {
       const settlementHash = "7f9a1b3c5d7e9f1a3b5c7d9e1f3a5b7c9d1e3f4f7e2a9b1c8d3e5f7a1b3c5d7e";
       const settledTime = new Date().toUTCString();
@@ -357,7 +402,7 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
 
             <button
               onClick={handleBroadcast}
-              disabled={!thresholdMet || isExecuting || proposal.status === "settled"}
+              disabled={!thresholdMet || isExecuting || proposal.status === "settled" || (!isDemo && !["ready", "pending"].includes(liveProposal?.status || ""))}
               className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all inline-flex items-center gap-2 shrink-0 ${
                 proposal.status === "settled"
                   ? "bg-neutral-800 text-neutral-500 cursor-not-allowed"
@@ -390,10 +435,10 @@ export default function ProposalReviewPage({ params }: ProposalPageProps) {
             <div className="flex items-center justify-between text-xs font-semibold">
               <span className="flex items-center gap-1.5 text-neutral-300">
                 <Users size={14} className="text-neutral-400" />
-                Signer Status Tracker (Threshold: {proposal.threshold} of {proposal.totalSigners})
+                Signer Status Tracker (Required weight: {proposal.threshold})
               </span>
               <span className={thresholdMet ? "text-emerald-400" : "text-amber-400"}>
-                {signedCount} of {proposal.threshold} Signatures Collected ({percent}%)
+                {signedCount} of {proposal.threshold} Signing Weight Collected ({percent}%)
                 {!thresholdMet && (
                   <span className="text-neutral-400 font-normal ml-1">
                     — {remaining} remaining

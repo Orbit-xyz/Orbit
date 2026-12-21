@@ -1,5 +1,7 @@
 "use client";
 
+import { isDemoModeSession } from "@/lib/demo-mode";
+
 import React, { useState, useEffect, useMemo } from "react";
 import { StrKey } from "@stellar/stellar-sdk";
 import {
@@ -290,9 +292,7 @@ export function TaxComplianceView() {
   const [disbursementsError, setDisbursementsError] = useState<string | null>(null);
 
   useEffect(() => {
-    const isDemo =
-      process.env.NEXT_PUBLIC_DEMO_MODE === "true" ||
-      (typeof window !== "undefined" && !localStorage.getItem("orbit_auth_token"));
+    const isDemo = !user?.id && isDemoModeSession(user?.id);
     if (isDemo) {
       setDisbursements(SAMPLE_DISBURSEMENTS);
       setDisbursementsError(null);
@@ -301,13 +301,14 @@ export function TaxComplianceView() {
     }
 
     let cancelled = false;
+    setDisbursements([]);
     setDisbursementsLoading(true);
     setDisbursementsError(null);
     import("@/lib/api")
       .then(({ fetchSettledDisbursements }) => fetchSettledDisbursements(selectedYear))
       .then((rows) => {
         if (!cancelled) {
-          setDisbursements(rows as unknown as SettledBatchDisbursement[]);
+          setDisbursements(rows);
         }
       })
       .catch((err) => {
@@ -325,7 +326,7 @@ export function TaxComplianceView() {
     return () => {
       cancelled = true;
     };
-  }, [selectedYear]);
+  }, [selectedYear, user?.id]);
 
   const ytdSummaries = useMemo(() => {
     return calculateYearToDateSummaries(disbursements, contractors, selectedYear);
@@ -373,6 +374,9 @@ export function TaxComplianceView() {
 
   return (
     <div className="space-y-6">
+      {disbursementsLoading && <p role="status">Loading confirmed payouts…</p>}
+      {disbursementsError && <p role="alert" className="text-red-700">{disbursementsError}</p>}
+      {!disbursementsLoading && !disbursementsError && disbursements.length === 0 && <p>No confirmed payouts for this year.</p>}
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-black/10 pb-4">
         <div>
