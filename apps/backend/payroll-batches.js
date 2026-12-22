@@ -1,6 +1,43 @@
 'use strict';
 
-const { StrKey } = require('@stellar/stellar-sdk');
+const { StrKey, TransactionBuilder, Networks, Horizon } = require('@stellar/stellar-sdk');
+const { decodeCall } = require('./live-transactions');
+
+async function verifyPayroll(server, batch, merchantWallet) {
+    if (!/^[0-9a-f]{64}$/i.test(batch.tx_hash || '')) throw new Error('Invalid payroll transaction hash');
+    const txHash = batch.tx_hash.toLowerCase();
+    const confirmation = await server.getTransaction(txHash);
+    let envelope = confirmation.envelopeXdr;
+    let timestamp = Number(confirmation.createdAt) * 1000;
+    if (confirmation.status === 'NOT_FOUND') {
+        const network = process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+        const horizonUrl = process.env.HORIZON_URL || (network === Networks.PUBLIC ? 'https://horizon.stellar.org' : network === Networks.TESTNET ? 'https://horizon-testnet.stellar.org' : null);
+        if (!horizonUrl) throw new Error('Horizon URL is required for historical payroll verification');
+        const record = await new Horizon.Server(horizonUrl).transactions().transaction(txHash).call();
+        if (!record.successful || record.hash.toLowerCase() !== txHash) throw new Error('Historical payroll transaction failed');
+        envelope = record.envelope_xdr;
+        timestamp = Date.parse(record.created_at);
+    } else if (confirmation.status !== 'SUCCESS') {
+        throw new Error('Payroll transaction has not succeeded');
+    }
+    if (!envelope) throw new Error('Confirmed payroll transaction evidence is unavailable');
+    const tx = TransactionBuilder.fromXDR(envelope, process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET);
+    if (Buffer.from(tx.hash()).toString('hex') !== txHash) throw new Error('Payroll transaction hash does not match evidence');
+    const call = decodeCall(tx);
+    const [sender, token, splits] = call.args;
+    const orbitContract = process.env.ORBIT_CONTRACT_ID;
+    if (!orbitContract || call.contract !== orbitContract) throw new Error('Payroll contract is not the configured Orbit contract');
+    if (call.fn !== 'batch_disburse' || call.contract !== batch.contract_id || call.source !== merchantWallet || call.transactionSource !== merchantWallet || sender !== merchantWallet || token !== batch.token_id || !Array.isArray(splits) || splits.length !== batch.recipients.length) throw new Error('Payroll transaction does not match batch');
+    for (let i = 0; i < splits.length; i++) {
+        const recipient = batch.recipients[i];
+        const [whole, fraction = ''] = String(recipient.amount).split('.');
+        if (!/^[0-9]+$/.test(whole) || !/^[0-9]{0,7}$/.test(fraction)) throw new Error('Invalid payroll amount');
+        const units = BigInt(whole) * 10000000n + BigInt(fraction.padEnd(7, '0'));
+        if (splits[i].recipient !== recipient.wallet_address || splits[i].token !== token || BigInt(splits[i].amount) !== units || units <= 0n) throw new Error('Payroll recipients do not match transaction');
+    }
+    if (!Number.isSafeInteger(timestamp) || timestamp <= 0) throw new Error('Confirmed payroll ledger timestamp is unavailable');
+    return new Date(timestamp).toISOString();
+}
 
 function registerPayrollBatchRoutes(app, getSupabase, authenticateMerchant, getSorobanServer) {
     app.get('/payroll/batches', authenticateMerchant, async (req, res) => {
@@ -14,6 +51,40 @@ function registerPayrollBatchRoutes(app, getSupabase, authenticateMerchant, getS
         } catch (error) {
             console.error('Failed to load payroll batches:', error);
             res.status(500).json({ error: 'Failed to load payroll batches' });
+        }
+    });
+
+    app.get('/payroll/disbursements/settled', authenticateMerchant, async (req, res) => {
+        const year = Number(req.query.year);
+        if (!Number.isInteger(year) || year < 1900 || year > 9998) {
+            return res.status(400).json({ error: 'A valid tax year is required' });
+        }
+        const token = process.env.USDC_CONTRACT_ID || process.env.TOKEN_CONTRACT_ID;
+        if (!token) return res.status(503).json({ error: 'USDC token is not configured' });
+        try {
+            const { data, error } = await getSupabase().from('payroll_batches')
+                .select('contract_id,token_id,recipients,confirmed_at,tx_hash')
+                .eq('token_id', token)
+                .eq('merchant_id', req.merchant.id)
+                .eq('status', 'confirmed');
+            if (error) throw error;
+            const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
+            if (!server) return res.status(503).json({ error: 'Soroban RPC is not configured' });
+            const verified = [];
+            for (const batch of data || []) {
+                const settledAt = await verifyPayroll(server, batch, req.merchant.wallet_address);
+                if (new Date(settledAt).getUTCFullYear() === year) verified.push({ ...batch, settledAt });
+            }
+            const disbursements = verified.flatMap(batch => batch.recipients.map(recipient => ({
+                contractorWallet: recipient.wallet_address,
+                amountUsdc: Number(recipient.amount),
+                settledAt: batch.settledAt,
+                txHash: batch.tx_hash,
+            })));
+            res.json({ disbursements });
+        } catch (error) {
+            console.error('Failed to load settled payroll disbursements:', error);
+            res.status(500).json({ error: 'Failed to load settled payroll disbursements' });
         }
     });
 
@@ -47,9 +118,11 @@ function registerPayrollBatchRoutes(app, getSupabase, authenticateMerchant, getS
         try {
             const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
             if (!server) return res.status(503).json({ error: 'Soroban RPC is not configured' });
-            const confirmation = await server.getTransaction(tx_hash);
-            if (confirmation.status !== 'SUCCESS') {
-                return res.status(409).json({ error: 'Payroll transaction has not been confirmed on-chain' });
+            let confirmedAt;
+            try {
+                confirmedAt = await verifyPayroll(server, { tx_hash, contract_id, token_id, recipients }, req.merchant.wallet_address);
+            } catch (error) {
+                return res.status(422).json({ error: error.message });
             }
             const { data, error } = await getSupabase().from('payroll_batches')
                 .insert({
@@ -60,7 +133,7 @@ function registerPayrollBatchRoutes(app, getSupabase, authenticateMerchant, getS
                     total_amount: `${totalUnits / 10_000_000n}.${String(totalUnits % 10_000_000n).padStart(7, '0')}`,
                     status: 'confirmed',
                     tx_hash,
-                    confirmed_at: new Date().toISOString(),
+                    confirmed_at: confirmedAt,
                 })
                 .select('id,contract_id,token_id,recipients,total_amount,status,tx_hash,created_at,confirmed_at')
                 .single();

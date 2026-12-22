@@ -8,7 +8,7 @@ on:
       - ".nvmrc"
   push:
     branches:
-      - "feat/issues-233-236-merchant-workflows"
+      - "main"
     paths:
       - "apps/frontend/**"
       - ".github/workflows/frontend.yml"

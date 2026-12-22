@@ -17,6 +17,7 @@ import {
 import { useTranslations } from "next-intl";
 import { MerchantUser } from "@/lib/auth-context";
 import { submitChurnSurvey, fetchMerchantProfile, applyRetentionCoupon } from "@/lib/api";
+import { vaultLifecycle } from "@/lib/checkout-soroban";
 import { isDemoModeSession } from "@/lib/demo-mode";
 
 interface VaultModalProps {
@@ -54,6 +55,9 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
     }
     return "active";
   });
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultReady, setVaultReady] = useState(false);
   const [pauseSuccessMsg, setPauseSuccessMsg] = useState<string | null>(null);
 
   // Cancellation & Retention Survey Flow State
@@ -87,6 +91,22 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
       .catch(() => setRetentionOffer(null));
   }, [isOpen, user?.id]);
 
+  const vaultInput = async () => {
+    const { merchant } = await fetchMerchantProfile();
+    return { subscriber: stellarAddress, merchant: merchant.wallet_address, contractId: merchant.contract_id };
+  };
+  useEffect(() => {
+    if (!isOpen) return;
+    if (isDemoModeSession(user.id)) { setVaultReady(true); return; }
+    let cancelled = false;
+    setVaultReady(false);
+    setVaultError(null);
+    vaultInput().then(input => vaultLifecycle("read", input)).then(result => {
+      if (!cancelled) { setVaultStatus(result.paused ? "paused" : "active"); setVaultReady(true); }
+    }).catch(err => { if (!cancelled) setVaultError(err instanceof Error ? err.message : "Unable to load vault"); });
+    return () => { cancelled = true; };
+  }, [isOpen, stellarAddress, user.id]);
+
   const dialogRef = useDialogFocus(isOpen, onClose);
 
   if (!isOpen) return null;
@@ -105,33 +125,30 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
 
   // Toggle Vault Status between Active and Paused without destroying allowance
   const handleTogglePause = async () => {
+    if (!vaultReady || vaultBusy || cancellingOnChain) return;
+    setPauseSuccessMsg(null);
     const nextStatus = vaultStatus === "active" ? "paused" : "active";
+    let confirmedHash: string | undefined;
     const demoMode = isDemoModeSession(user?.id);
     if (!demoMode) {
       try {
-        const { submitVaultLifecycleAction } = await import("@/lib/api");
-        await submitVaultLifecycleAction(
-          nextStatus === "paused" ? "pause" : "resume",
-          {
-            walletAddress: stellarAddress || user.walletAddress || "",
-            merchantId: user.id,
-          }
-        );
+        setVaultBusy(true);
+        setVaultError(null);
+        const result = await vaultLifecycle(nextStatus === "paused" ? "pause" : "resume", await vaultInput());
+        confirmedHash = result.txHash;
       } catch (err) {
-        setPauseSuccessMsg(
-          err instanceof Error ? err.message : "Failed to update vault status on-chain."
-        );
+        setVaultError(err instanceof Error ? err.message : "Failed to update vault status on-chain.");
         return;
-      }
+      } finally { setVaultBusy(false); }
     } else if (typeof window !== "undefined") {
       localStorage.setItem(`orbit_vault_status_${user.id || "default"}`, nextStatus);
     }
     setVaultStatus(nextStatus);
-    setPauseSuccessMsg(
+    setPauseSuccessMsg((
       nextStatus === "paused"
         ? "Vault paused. Allowance is preserved on-chain, but automated pull settlements are suspended."
         : "Vault resumed. Automated pull settlement scheduling is now active."
-    );
+      ) + (confirmedHash ? ` Transaction: ${confirmedHash}` : ""));
     setTimeout(() => setPauseSuccessMsg(null), 4000);
   };
 
@@ -177,23 +194,22 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
 
   // Confirm Final On-Chain Cancellation calling contract cancel_vault
   const handleConfirmCancelVault = async () => {
+    if (!vaultReady || vaultBusy || cancellingOnChain) return;
+    setVaultError(null);
     setCancellingOnChain(true);
     try {
       const demoMode = isDemoModeSession(user?.id);
       if (!demoMode) {
-        const { submitVaultLifecycleAction } = await import("@/lib/api");
-        const res = await submitVaultLifecycleAction("cancel", {
-          walletAddress: stellarAddress || user.walletAddress || "",
-          merchantId: user.id,
-        });
+        const res = await vaultLifecycle("cancel", await vaultInput());
         if (!res.txHash) {
           throw new Error("On-chain cancel_vault did not return a transaction hash.");
         }
         setCancelTxHash(res.txHash);
+        setVaultReady(false);
         if (user?.id) {
           void submitChurnSurvey({
             merchant_id: user.id,
-            subscriber_wallet: user.walletAddress || user.linkedVaults?.stellar || "unknown",
+            subscriber_wallet: stellarAddress,
             reason: selectedReason,
             comment: feedbackNotes || null,
             retention_accepted: false,
@@ -219,7 +235,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
         }
       }
     } catch (err) {
-      setPauseSuccessMsg(
+      setVaultError(
         err instanceof Error ? err.message : "Failed to cancel vault on-chain."
       );
     } finally {
@@ -432,7 +448,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
                   <button
                     type="button"
                     onClick={handleConfirmCancelVault}
-                    disabled={cancellingOnChain}
+                    disabled={cancellingOnChain || !vaultReady || vaultBusy}
                     className="button button-primary text-xs h-9 px-4 bg-red-600 hover:bg-red-700 text-white disabled:opacity-50 inline-flex items-center gap-1.5"
                   >
                     {cancellingOnChain ? (
@@ -450,6 +466,8 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
           </div>
         )}
 
+        {vaultError && <p role="alert" className="text-red-700 text-xs mt-2">{vaultError}</p>}
+
         {/* Default View: Vault Settings, Status Toggle, and Cancel Flow Trigger */}
         {cancelStep === "none" && (
           <form onSubmit={handleSave} className="mt-5 space-y-5">
@@ -458,7 +476,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
               <div className="flex items-center justify-between">
                 <div>
                   <div className="text-xs font-bold text-black flex items-center gap-1.5">
-                    {vaultStatus === "active" ? (
+                    {!vaultReady ? <span className="text-neutral-600">Vault status unavailable</span> : vaultStatus === "active" ? (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-mono font-bold">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
                         ACTIVE ALLOWANCE
@@ -471,7 +489,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
                     )}
                   </div>
                   <p className="text-[11px] text-neutral-500 mt-1">
-                    {vaultStatus === "active"
+                    {!vaultReady ? "Confirm the subscriber and merchant wallets to load the vault." : vaultStatus === "active"
                       ? "Automated pull execution is active per interval schedule."
                       : "Pulls suspended without destroying contract allowance."}
                   </p>
@@ -480,6 +498,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
                 <button
                   type="button"
                   onClick={handleTogglePause}
+                  disabled={!vaultReady || vaultBusy}
                   className={`text-xs px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition-colors shadow-2xs ${
                     vaultStatus === "active"
                       ? "bg-white border border-black/15 text-neutral-800 hover:bg-neutral-100"
