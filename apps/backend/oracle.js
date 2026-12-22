@@ -339,19 +339,29 @@ async function getSupportedRates({ supabase, fetchImpl } = {}) {
 // Refreshes the exchange_rates cache on a fixed interval. The first sync runs
 // immediately so the cache is warm as soon as the API boots.
 function startOracleWorker({ supabase, fetchImpl, intervalMs = DEFAULT_SYNC_INTERVAL_MS, onError } = {}) {
-    const sync = () =>
-        syncRates({ supabase, fetchImpl }).catch((err) => {
+    let timer = null;
+    let current = null;
+    const sync = () => {
+        if (current) return current;
+        current = syncRates({ supabase, fetchImpl }).catch((err) => {
             if (typeof onError === 'function') return onError(err);
             console.error('Oracle rate sync failed:', err?.message || err);
             return null;
+        }).finally(() => {
+            current = null;
         });
+        return current;
+    };
 
     sync();
-    const timer = setInterval(sync, intervalMs);
+    timer = setInterval(sync, intervalMs);
     if (typeof timer.unref === 'function') timer.unref();
 
     return {
-        stop: () => clearInterval(timer),
+        async stop() {
+            clearInterval(timer);
+            await current;
+        },
         sync,
     };
 }

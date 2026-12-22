@@ -284,7 +284,7 @@ fn test_pull_authorized_by_different_merchant_fails() {
 }
 
 #[test]
-fn test_create_vault_overwrites_existing_terms_and_resets_last_pull_timestamp() {
+fn test_create_vault_rejects_replacing_existing_terms_and_preserves_pull_timestamp() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -312,21 +312,19 @@ fn test_create_vault_overwrites_existing_terms_and_resets_last_pull_timestamp() 
     orbit_client.pull_funds(&user, &merchant);
     assert_eq!(token_client.balance(&merchant), 29_0000000);
 
-    // Overwrite the vault terms with 40 USDC and 172800s interval
-    orbit_client.create_vault(&user, &merchant, &token_address, &40_0000000, &172800);
+    // A second subscription for this user/merchant must not replace its vault.
+    let result =
+        orbit_client.try_create_vault(&user, &merchant, &token_address, &40_0000000, &172800);
+    assert!(result.is_err());
 
-    // Check persistent storage to verify overwritten terms and reset last_pull_timestamp = 0
     let key = vault_key(&user, &merchant);
-    let vault_before_pull: VaultData =
+    let vault_after_rejected_replacement: VaultData =
         env.as_contract(&contract_id, || load_vault(&env, &key).unwrap());
-    assert_eq!(vault_before_pull.amount_per_interval, 40_0000000);
-    assert_eq!(vault_before_pull.interval_seconds, 172800);
-    assert_eq!(vault_before_pull.last_pull_timestamp, 0);
-
-    // Because last_pull_timestamp was reset to 0, pulling immediately at t = 1000 succeeds with new amount!
-    orbit_client.pull_funds(&user, &merchant);
-    assert_eq!(token_client.balance(&merchant), 69_0000000); // 29 + 40
-    assert_eq!(token_client.balance(&user), 31_0000000); // 100 - 69
+    assert_eq!(vault_after_rejected_replacement.amount_per_interval, 29_0000000);
+    assert_eq!(vault_after_rejected_replacement.interval_seconds, 86400);
+    assert_eq!(vault_after_rejected_replacement.last_pull_timestamp, 1000);
+    assert_eq!(token_client.balance(&merchant), 29_0000000);
+    assert_eq!(token_client.balance(&user), 71_0000000);
 }
 
 #[test]
@@ -4507,16 +4505,7 @@ fn test_funds_pulled_event_reports_discounted_amount() {
     let pull_data = (80i128, 1_100u64).into_val(&env);
     let expected = soroban_sdk::vec![&env, (contract_id.clone(), pull_topics, pull_data)];
     let all = env.events().all().filter_by_contract(&contract_id);
-    let mut found = false;
-    let mut i = 0;
-    while i < all.len() {
-        let ev = all.get(i).unwrap();
-        if ev == expected.get(0).unwrap() {
-            found = true;
-        }
-        i += 1;
-    }
-    assert!(found);
+    assert_eq!(all, expected);
 }
 
 #[test]
@@ -4559,16 +4548,7 @@ fn test_funds_pulled_event_reports_stake_discount_amount() {
     let pull_data = (80i128, 1_000u64).into_val(&env);
     let expected = soroban_sdk::vec![&env, (contract_id.clone(), pull_topics, pull_data)];
     let all = env.events().all().filter_by_contract(&contract_id);
-    let mut found = false;
-    let mut i = 0;
-    while i < all.len() {
-        let ev = all.get(i).unwrap();
-        if ev == expected.get(0).unwrap() {
-            found = true;
-        }
-        i += 1;
-    }
-    assert!(found);
+    assert_eq!(all, expected);
 }
 
 

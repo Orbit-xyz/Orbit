@@ -13,6 +13,7 @@ const path = require('path');
 const { z } = require('zod');
 const { Address, xdr, scValToNative, nativeToScVal } = require('@stellar/stellar-sdk');
 const { writeAuditLog } = require('./audit');
+const SNAPSHOT_OPERATOR_TOKEN_MIN_LENGTH = 32;
 
 const SNAPSHOT_SCHEMA_VERSION = '1.0.0';
 const DEFAULT_SNAPSHOT_INTERVAL_MS = 24 * 60 * 60 * 1000; // Daily
@@ -909,11 +910,29 @@ const createSnapshotExportWorker = ({
     };
 
     const start = (intervalMs = DEFAULT_SNAPSHOT_INTERVAL_MS) => {
-        const timer = setInterval(() => {
-            runOnce().catch((err) => logger.error?.('Contract state snapshot worker failed:', err));
-        }, intervalMs);
-        if (typeof timer.unref === 'function') timer.unref();
-        return { stop: () => clearInterval(timer) };
+        let stopped = false;
+        let timer = null;
+        let current = null;
+        const tick = async () => {
+            current = runOnce().catch((err) => {
+                logger.error?.('Contract state snapshot worker failed:', err);
+            });
+            await current;
+            current = null;
+            if (!stopped) {
+                timer = setTimeout(tick, intervalMs);
+                timer.unref?.();
+            }
+        };
+        timer = setTimeout(tick, intervalMs);
+        timer.unref?.();
+        return {
+            async stop() {
+                stopped = true;
+                clearTimeout(timer);
+                await current;
+            },
+        };
     };
 
     return { runOnce, start };
@@ -933,8 +952,29 @@ const exportSnapshotRequestSchema = z.object({
     plan_ids: z.array(z.string().min(1)).optional().default([]),
 });
 
-const registerSnapshotRoutes = (app, getSupabase, authenticateMerchant, getSorobanServer) => {
-    app.post('/snapshots/export', authenticateMerchant, async (req, res) => {
+const authenticateSnapshotOperator = (req, res, next) => {
+    const expectedToken = process.env.SNAPSHOT_OPERATOR_TOKEN;
+    if (!expectedToken || expectedToken.length < SNAPSHOT_OPERATOR_TOKEN_MIN_LENGTH) {
+        return res.status(503).json({ error: 'Snapshot operator access is not configured' });
+    }
+
+    const authorization = req.get('authorization') || '';
+    const match = /^Bearer ([^\s]+)$/.exec(authorization);
+    if (!match) {
+        return res.status(401).json({ error: 'Snapshot operator authorization required' });
+    }
+
+    const suppliedToken = Buffer.from(match[1]);
+    const expected = Buffer.from(expectedToken);
+    if (suppliedToken.length !== expected.length || !crypto.timingSafeEqual(suppliedToken, expected)) {
+        return res.status(401).json({ error: 'Snapshot operator authorization required' });
+    }
+
+    return next();
+};
+
+const registerSnapshotRoutes = (app, getSupabase, authenticateOperator, getSorobanServer) => {
+    app.post('/snapshots/export', authenticateOperator, async (req, res) => {
         const parsed = exportSnapshotRequestSchema.safeParse(req.body ?? {});
         if (!parsed.success) {
             return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid request body' });
@@ -967,7 +1007,7 @@ const registerSnapshotRoutes = (app, getSupabase, authenticateMerchant, getSorob
         }
     });
 
-    app.post('/snapshots/restore', authenticateMerchant, async (req, res) => {
+    app.post('/snapshots/restore', authenticateOperator, async (req, res) => {
         const supabase = getSupabase();
         if (!supabase) {
             return res.status(500).json({ error: 'Supabase client not initialized' });
@@ -998,7 +1038,7 @@ const registerSnapshotRoutes = (app, getSupabase, authenticateMerchant, getSorob
         }
     });
 
-    app.get('/snapshots', authenticateMerchant, async (req, res) => {
+    app.get('/snapshots', authenticateOperator, async (req, res) => {
         const supabase = getSupabase();
         if (!supabase) {
             return res.status(500).json({ error: 'Supabase client not initialized' });
@@ -1033,5 +1073,6 @@ module.exports = {
     uploadSnapshotToColdStorage,
     restoreDatabaseFromSnapshot,
     createSnapshotExportWorker,
+    authenticateSnapshotOperator,
     registerSnapshotRoutes,
 };

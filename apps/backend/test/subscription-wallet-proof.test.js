@@ -37,6 +37,7 @@ const fakeSupabase = () => {
     const query = {
       select: () => query, order: () => query, limit: () => query, contains: () => query,
       eq: (key, value) => { predicates.push((row) => row[key] === value); return query; },
+      in: (key, values) => { predicates.push((row) => values.includes(row[key])); return query; },
       is: (key, value) => { predicates.push((row) => (row[key] ?? null) === value); return query; },
       gt: (key, value) => { predicates.push((row) => row[key] > value); return query; },
       neq: (key, value) => { predicates.push((row) => row[key] !== value); return query; },
@@ -202,8 +203,12 @@ describe('subscribing again to the same plan (#499)', () => {
   it('does not refuse another wallet or another plan', async () => {
     seed('active', mallory);
     expect((await askChallenge()).status).toBe(201);
+    const challengeCount = supabase.rows.customer_portal_challenges.length;
     seed('active');
-    expect((await askChallenge({ plan_id: otherPlanId })).status).toBe(201);
+    const res = await askChallenge({ plan_id: otherPlanId });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('merchant_vault_already_exists');
+    expect(supabase.rows.customer_portal_challenges).toHaveLength(challengeCount);
   });
 
   it('still issues a challenge for dunning recovery of a past_due subscription', async () => {

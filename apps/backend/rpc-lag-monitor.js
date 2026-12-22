@@ -151,9 +151,10 @@ function createRpcLagMonitor({
         return api;
     }
 
-    function stop() {
+    async function stop() {
         if (timer) clearInterval(timer);
         timer = null;
+        await inFlight;
     }
 
     const api = { poll, start, stop, getStatus, isRunning: () => timer !== null };

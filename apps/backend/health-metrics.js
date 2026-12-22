@@ -89,6 +89,17 @@ const webhookSslExpiringSoonGauge = new client.Gauge({
     registers: [businessRegistry],
 });
 
+const backgroundWorkerLastSuccess = new client.Gauge({
+    name: 'orbit_background_worker_last_success_timestamp_seconds',
+    help: 'Unix timestamp of the last successful run for each scheduled background worker',
+    labelNames: ['worker'],
+    registers: [businessRegistry],
+});
+
+const recordBackgroundWorkerSuccess = (worker, timestamp = Date.now()) => {
+    backgroundWorkerLastSuccess.set({ worker }, timestamp / 1000);
+};
+
 const recordWebhookSslStatus = ({ validCount, expiringSoonCount }) => {
     if (typeof validCount === 'number') webhookSslValidGauge.set(validCount);
     if (typeof expiringSoonCount === 'number') webhookSslExpiringSoonGauge.set(expiringSoonCount);
@@ -157,6 +168,7 @@ module.exports = {
     recordStaleRate,
     recordWebhookDelivery,
     recordWebhookSslStatus,
+    recordBackgroundWorkerSuccess,
     webhookSslValidGauge,
     webhookSslExpiringSoonGauge,
     setDbPoolSource,

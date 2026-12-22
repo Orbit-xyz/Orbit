@@ -94,14 +94,26 @@ function createLedgerIndexer({ supabase, server, contractId, startLedger, batchS
     }
 
     function start(intervalMs = 5000) {
-        const tick = async () => {
-            try { await ingest(); } catch { /* surfaced in readiness and structured logs */ }
-            await health();
+        let stopped = false;
+        let current = null;
+        const tick = () => {
+            if (stopped || current) return current;
+            current = (async () => {
+                try { await ingest(); } catch { /* surfaced in readiness and structured logs */ }
+                await health();
+            })().finally(() => { current = null; });
+            return current;
         };
         void tick();
-        const timer = setInterval(tick, intervalMs);
+        const timer = setInterval(() => { void tick(); }, intervalMs);
         timer.unref();
-        return { stop: () => clearInterval(timer) };
+        return {
+            async stop() {
+                stopped = true;
+                clearInterval(timer);
+                await current;
+            },
+        };
     }
     return { ingest, health, start, streamId };
 }

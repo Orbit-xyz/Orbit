@@ -302,6 +302,8 @@ function registerDomainRoutes(app, getSupabase, authenticateMerchant, options = 
  * converge without requiring a dashboard visit.
  */
 function startDomainVerificationWorker({ getSupabase, verifyDomain, intervalMs = 60_000, logger = console }) {
+  let stopped = false;
+  let current = null;
   const runOnce = async () => {
     const supabase = getSupabase();
     if (!supabase || typeof verifyDomain !== 'function') return;
@@ -318,11 +320,24 @@ function startDomainVerificationWorker({ getSupabase, verifyDomain, intervalMs =
       }
     }
   };
-  const timer = setInterval(() => {
-    runOnce().catch((err) => logger.warn('domain_verification_worker_query_failed', { error: err.message }));
-  }, intervalMs);
+  const tick = () => {
+    if (stopped || current) return current;
+    current = runOnce()
+      .catch((err) => logger.warn('domain_verification_worker_query_failed', { error: err.message }))
+      .finally(() => { current = null; });
+    return current;
+  };
+  const timer = setInterval(tick, intervalMs);
   timer.unref?.();
-  return { timer, runOnce };
+  return {
+    timer,
+    runOnce,
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      await current;
+    },
+  };
 }
 
 module.exports = {

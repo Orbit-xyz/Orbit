@@ -22,33 +22,6 @@ const {
   registerPrivacyRoutes,
 } = require('../privacy.js');
 
-function withCatchableSupabase(seed) {
-  const base = createFakeSupabase(seed);
-  const wrapBuilder = (builder) =>
-    new Proxy(builder, {
-      get(target, prop, receiver) {
-        if (prop === 'catch') {
-          return (onRejected) => Promise.resolve().then(() => target).catch(onRejected);
-        }
-        const val = Reflect.get(target, prop, receiver);
-        if (typeof val === 'function') {
-          return (...args) => {
-            const res = val.apply(target, args);
-            if (res && typeof res.then === 'function') {
-              return wrapBuilder(res);
-            }
-            return res;
-          };
-        }
-        return val;
-      },
-    });
-  return {
-    tables: base.tables,
-    from: (table) => wrapBuilder(base.from(table)),
-  };
-}
-
 describe('privacy', () => {
   const origMaster = process.env.PRIVACY_MASTER_KEY;
   const origSign = process.env.PRIVACY_COMPLIANCE_SIGNING_SECRET;
@@ -106,7 +79,7 @@ describe('privacy', () => {
   });
 
   it('destroyUserDek shreds the stored DEK so earlier ciphertext cannot be unlocked', async () => {
-    const supabase = withCatchableSupabase({ user_encryption_keys: [] });
+    const supabase = createFakeSupabase({ user_encryption_keys: [] });
     const merchantId = 'merch-1';
     const wallet = Keypair.random().publicKey();
 
@@ -127,7 +100,7 @@ describe('privacy', () => {
   it('executeErasureRequest shreds DEK, anonymizes records, signs certificate, and replays idempotently', async () => {
     const merchantId = 'merch-1';
     const wallet = Keypair.random().publicKey();
-    const supabase = withCatchableSupabase({
+    const supabase = createFakeSupabase({
       user_encryption_keys: [],
       subscriptions: [
         {
@@ -196,7 +169,7 @@ describe('privacy', () => {
   });
 
   it('registerPrivacyRoutes enforces auth and validation errors', async () => {
-    const supabase = withCatchableSupabase({
+    const supabase = createFakeSupabase({
       user_encryption_keys: [],
       subscriptions: [],
       audit_logs: [],

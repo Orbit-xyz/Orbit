@@ -478,6 +478,45 @@ const createEndpointAlertNotifier = (getSupabase, {
   );
 };
 
+const createWebhookSslAlertNotifier = (getSupabase, {
+  fetchImpl = globalThis.fetch,
+  emailRelayUrl,
+  telegramBotToken,
+  frontendUrl,
+  throttleStore,
+} = {}) => async ({ endpoint, merchant_id, status, daysRemaining, reason }) => {
+  if (!merchant_id) return [];
+  const supabase = getSupabase();
+  if (!supabase) return [];
+
+  const { data: channels, error } = await supabase
+    .from('webhook_alert_channels')
+    .select('*')
+    .eq('merchant_id', merchant_id)
+    .eq('active', true);
+  if (error) throw error;
+  if (!channels?.length) return [];
+  if (!await claimMerchantAlertSlot(merchant_id, { throttleStore, now: Date.now })) return [];
+
+  const alert = {
+    action: 'triggered',
+    incident_id: crypto.randomUUID(),
+    title: `Webhook TLS certificate alert: ${reason}`,
+    endpoint_url: endpoint,
+    failed_event_type: 'webhook.ssl_certificate',
+    error_code: status.error || null,
+    response_status: status.error || `Certificate expires in ${daysRemaining} days`,
+    consecutive_failures: null,
+    failure_rate: null,
+    opened_at: new Date().toISOString(),
+    resolved_at: null,
+    dlq_url: dlqInspectorUrl(null, frontendUrl),
+  };
+  return Promise.all(channels.map((channel) =>
+    dispatchIncidentAlert(channel, alert, { fetchImpl, emailRelayUrl, telegramBotToken }),
+  ));
+};
+
 module.exports = {
     FAILURE_WINDOW_MS,
     MERCHANT_ALERT_THROTTLE_MS,
@@ -491,5 +530,6 @@ module.exports = {
     dispatchIncidentAlert,
     createDeliveryAlertObserver,
     createEndpointAlertNotifier,
+    createWebhookSslAlertNotifier,
     registerWebhookAlertRoutes,
 };

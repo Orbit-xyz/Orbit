@@ -204,8 +204,26 @@ describe('Pre-billing liquidity monitor (#208)', () => {
         low_balance: true,
         allowance_expiring: false,
         checked_at: '2026-01-01T00:00:00.000Z',
+        warning_for_billing_date: '2026-01-02T00:00:00.000Z',
       },
     });
+  });
+
+  it('sends at most one warning per billing date', async () => {
+    const db = seedDb([makeSubscription()]);
+    const options = {
+      now: new Date('2026-01-01T00:00:00Z'),
+      chain: makeChain('0', '290000000'),
+      fetchImpl: makeFetch(),
+    };
+
+    const first = await runPreBillingScan(db, options);
+    const second = await runPreBillingScan(db, options);
+
+    expect(first.warnings).toHaveLength(1);
+    expect(second.warnings).toEqual([]);
+    expect(db.tables.subscriptions[0].metadata.liquidity.warning_for_billing_date)
+      .toBe('2026-01-02T00:00:00.000Z');
   });
 
   it('records a healthy snapshot too, so the dashboard can show it as good', async () => {
