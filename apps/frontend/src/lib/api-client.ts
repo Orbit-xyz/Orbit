@@ -1,4 +1,4 @@
-import { liveRequest } from "./api";
+import { liveRequest, merchantRequestHeaders, submitChurnSurvey } from "./api";
 const API_BASE = typeof window !== 'undefined' ? window.location.origin : '';
 
 export interface ApiResponse<T> {
@@ -17,7 +17,7 @@ async function fetchApi<T>(
     const response = await fetch(url, {
       ...options,
       headers: {
-        'Content-Type': 'application/json',
+        ...merchantRequestHeaders(),
         ...options.headers,
       },
     });
@@ -118,10 +118,8 @@ export const churnSurveyApi = {
     comment?: string;
     retention_accepted?: boolean;
   }) {
-    return fetchApi('/api/churn-survey/submit', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    try { return { success: true, data: await submitChurnSurvey(input) }; }
+    catch (error) { return { success: false, error: error instanceof Error ? error.message : 'Could not submit survey' }; }
   },
 
   async getAggregates(
@@ -148,7 +146,7 @@ export const churnSurveyApi = {
     });
 
     const url = new URL(`/api/churn-survey/export?${params.toString()}`, API_BASE).toString();
-    const response = await fetch(url);
+    const response = await fetch(url, { headers: merchantRequestHeaders() });
 
     if (!response.ok) {
       throw new Error(`Export failed: ${response.statusText}`);

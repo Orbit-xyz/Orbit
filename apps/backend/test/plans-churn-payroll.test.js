@@ -42,32 +42,17 @@ describe('Plans list, Churn surveys, and Payroll contacts (#401, #402, #403)', (
   });
 
   describe('POST /churn-surveys and GET /churn-surveys (#402)', () => {
-    it('validates and persists a churn survey response', async () => {
-      const inserted = { id: 's1', merchant_id: merchantId, reason: 'Too expensive' };
-      const query = {
-        insert: vi.fn().mockReturnThis(),
-        select: vi.fn().mockReturnThis(),
-        single: vi.fn().mockResolvedValue({ data: inserted, error: null }),
+    it('rejects an unproved subscriber submission', async () => {
+      const subscriptions = {
+        select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue({ data: [{ id: 's1' }], error: null }),
       };
-      tableHandlers.churn_survey_responses = query;
-
+      tableHandlers.subscriptions = subscriptions;
       const res = await request(app).post('/churn-surveys').send({
-        merchant_id: merchantId,
-        subscriber_wallet: validWallet,
-        reason: 'Too expensive',
-        comment: 'Need a smaller tier',
-        retention_accepted: false,
+        merchant_id: merchantId, subscriber_wallet: validWallet,
+        reason: 'Too expensive', retention_accepted: false,
       });
-
-      expect(res.status).toBe(201);
-      expect(res.body.response).toEqual(inserted);
-      expect(query.insert).toHaveBeenCalledWith([
-        expect.objectContaining({
-          merchant_id: merchantId,
-          subscriber_wallet: validWallet,
-          reason: 'Too expensive',
-        }),
-      ]);
+      expect(res.status).toBe(401);
     });
 
     it('rejects invalid churn survey payloads with 400', async () => {
@@ -83,7 +68,8 @@ describe('Plans list, Churn surveys, and Payroll contacts (#401, #402, #403)', (
       const query = {
         select: vi.fn().mockReturnThis(),
         eq: vi.fn().mockReturnThis(),
-        order: vi.fn().mockResolvedValue({ data: rows, error: null }),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue({ data: rows, error: null }),
       };
       tableHandlers.churn_survey_responses = query;
 

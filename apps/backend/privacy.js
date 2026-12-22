@@ -256,6 +256,11 @@ async function executeErasureRequest({
     const subjectHash = computeSubjectHash(merchantId, customerWalletAddress);
     const pseudonym = computePseudonym(merchantId, customerWalletAddress);
 
+    // Purge survey text even on retries of older erasure certificates.
+    const { error: surveyError } = await supabase.from('churn_survey_responses').delete()
+        .eq('merchant_id', merchantId).eq('subscriber_wallet', customerWalletAddress);
+    if (surveyError) throw surveyError;
+
     // 1. Check idempotency: Return existing certificate if already shredded
     const { data: existingCert } = await supabase
         .from('compliance_deletion_certificates')

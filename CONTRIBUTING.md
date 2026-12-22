@@ -85,18 +85,18 @@ Create the tables by running `apps/backend/schema.sql` in your Supabase project.
 
 ### End-to-End Tests
 
-E2E tests run against a local Stellar network and Postgres database, testing the full flow from plan creation through payment, subscription management, pulls, dunning, webhooks, and payroll disbursement.
+The E2E harness is being rebuilt to exercise payment and subscription flows against a local Stellar network and database. The current default run is an infrastructure smoke check only.
 
 #### Prerequisites
 
 - Docker and Docker Compose
-- Node.js 18+
+- Node.js 22+
 
 #### Running locally
 
 ```bash
-# Install dependencies
-npm install
+# Install the locked dependencies
+npm ci
 
 # Run E2E tests (sets up and tears down containers automatically)
 npm run test:e2e
@@ -105,23 +105,23 @@ npm run test:e2e
 npm run test:e2e -- --verbose
 ```
 
-The test suite will:
-1. Start a Stellar quickstart container with local network
-2. Start a Postgres database
-3. Run all migrations
-4. Execute end-to-end tests covering:
-   - Create subscription plan
-   - Subscribe to plan (create vault)
-   - First payment pull
-   - Renewal pull (recurring)
-   - Pause/resume subscription
-   - Cancel subscription
-   - Failed pull and dunning workflow
-   - Webhook delivery and signing
-   - Payroll batch disbursement
-   - Gift passes with payment
+The current harness provisions PostgreSQL and Stellar Quickstart, then runs an
+infrastructure smoke check by default. It is not yet an end-to-end test of the
+API, contracts, workers, or webhooks. The older opt-in suite writes expected
+results directly to database tables and must not be treated as behavioral
+coverage. It requires `E2E_SUPABASE_URL` (an HTTP endpoint) and
+`E2E_SUPABASE_SERVICE_ROLE_KEY`; do not point it at a database containing real
+data. A full end-to-end run still needs PostgREST/Supabase provisioning and a
+real worker/signing service, plus application-level transaction scenarios.
 
-All containers are automatically cleaned up after tests complete.
+Startup now uses unique containers and loopback-only dynamically allocated
+ports. It fails on database migration errors, waits for the Stellar RPC
+health endpoint, and provisions a locally deployed contract and test asset.
+Build the contract WASM with `cargo build --locked --target wasm32v1-none --release`
+in `contracts/soroban` before running the harness. Setup applies the base
+section of `apps/backend/schema.sql` and then runs the numbered migrations,
+failing immediately if any SQL fails. This bootstrap has not yet been verified
+against the complete migration sequence.
 
 #### CI/CD
 

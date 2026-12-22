@@ -7,12 +7,13 @@ const setup = require('./setup');
 
 class E2ETestSuite {
     constructor(config) {
-        this.db = createClient(
-            `postgres://${config.database.user}:${config.database.password}@${config.database.host}:${config.database.port}/${config.database.database}`,
-            'secret-key'
-        );
-
-        this.rpc = rpc(config.stellar.rpcUrl);
+        const supabaseUrl = process.env.E2E_SUPABASE_URL;
+        const supabaseKey = process.env.E2E_SUPABASE_SERVICE_ROLE_KEY;
+        if (!supabaseUrl || !/^https?:\/\//i.test(supabaseUrl) || !supabaseKey) {
+            throw new Error('Legacy suite requires E2E_SUPABASE_URL (HTTP) and E2E_SUPABASE_SERVICE_ROLE_KEY');
+        }
+        this.db = createClient(supabaseUrl, supabaseKey);
+        this.rpc = new rpc.Server(config.stellar.rpcUrl, { allowHttp: true });
         this.horizonUrl = config.stellar.horizonUrl;
 
         this.merchantKeypair = Keypair.random();

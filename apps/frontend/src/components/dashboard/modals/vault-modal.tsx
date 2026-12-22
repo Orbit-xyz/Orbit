@@ -197,7 +197,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
             reason: selectedReason,
             comment: feedbackNotes || null,
             retention_accepted: false,
-          }).catch(() => {});
+          }, user.walletProvider).catch(() => {});
         }
       } else {
         await new Promise((resolve) => setTimeout(resolve, 1400));
