@@ -27,6 +27,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `IDEMPOTENCY_KEY_TTL_SECONDS` | How long an `Idempotency-Key` replays its stored response (defaults to 24h) | `86400` |
 | `IDEMPOTENCY_IN_PROGRESS_TIMEOUT_SECONDS` | After this long an unfinished claim is treated as abandoned and may be retried (defaults to 300) | `300` |
 | `PREPARE_LOCK_TTL_SECONDS` | Billing lease held while `/trigger-pull` simulates a pull (defaults to 60) | `60` |
+| `SNAPSHOT_OPERATOR_TOKEN` | Bearer token (minimum 32 characters) for platform-wide snapshot export, listing and restore | `long-random-token` |
 | `RECONCILE_INTERVAL_MS` | Delay between reconciliation worker runs (defaults to 60000) | `60000` |
 | `RECONCILE_EVENT_LOOKBACK_LEDGERS` | Ledgers scanned back when no event cursor is stored or it has left RPC retention (defaults to 17280, ~1 day) | `17280` |
 | `RECONCILE_GRACE_SECONDS` | Subscriptions younger than this are not checked against `get_vault` (defaults to 300) | `300` |
@@ -53,7 +54,14 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `RECURRING_PULLS_ENABLED` | Starts the recurring pull daemon only when explicitly set to `true`; requires the relayer and the recurring-pull migration | `false` |
 | `RECURRING_PULL_SIGNER_URL` | HTTPS endpoint for the merchant-controlled signer/HSM gateway; receives a scoped pull authorization, never a private key | `https://signer.example/sign` |
 | `RECURRING_PULL_SIGNER_TOKEN` | Bearer token used to authenticate requests to the configured signer | `******` |
-| `DUNNING_INTERVAL_MS` | How often due dunning steps run while the recurring pull worker is enabled (#488) | `3600000` |
+| `DUNNING_ENABLED` | Enables scheduled retries of due dunning steps when recurring pulls are enabled | `true` |
+| `DUNNING_INTERVAL_MS` | Delay between scheduled dunning runs (defaults to 3600000 ms) | `3600000` |
+| `BACKGROUND_WORKERS_ENABLED` | Enables or disables the scheduled workers as a group | `true` |
+| `BACKGROUND_WORKER_LOCK_TTL_SECONDS` | Distributed worker lease duration; the lease is renewed during longer runs | `300` |
+| `WEBHOOK_DLQ_RETRY_ENABLED` / `WEBHOOK_DLQ_RETRY_INTERVAL_MS` | Enable dead-letter retries and set their scan interval (defaults to enabled / 60000 ms) | `true` / `60000` |
+| `WEBHOOK_SSL_MONITOR_ENABLED` / `WEBHOOK_SSL_MONITOR_INTERVAL_MS` | Enable webhook certificate alerts and set the scan interval (defaults to enabled / weekly) | `true` / `604800000` |
+| `SETTLEMENT_RECONCILIATION_ENABLED` / `SETTLEMENT_RECONCILIATION_INTERVAL_MS` | Enable nightly settlement reports and set the repeat interval (defaults to enabled / daily) | `true` / `86400000` |
+| `PREBILLING_MONITOR_ENABLED` / `PREBILLING_MONITOR_INTERVAL_MS` | Enable renewal liquidity warnings and set the scan interval (defaults to enabled / hourly); requires `USDC_CONTRACT_ID` and `ORBIT_CONTRACT_ID` | `true` / `3600000` |
 | `RECURRING_PULL_INTERVAL_MS` | Delay between daemon scans (defaults to 30000 ms) | `30000` |
 | `RECURRING_PULL_MAX_ATTEMPTS` | Maximum submission attempts per cycle, including the first attempt (defaults to 4) | `4` |
 | `RELAYER_RATE_LIMIT_MAX` / `RELAYER_RATE_LIMIT_WINDOW_MS` | Relay requests allowed per merchant per window (defaults to 10 per 60000 ms) | `10` |
@@ -721,7 +729,7 @@ A refund moves tokens on-chain with the contract's `refund_subscriber`, which pu
 
 ### 5d. Dunning (#488)
 
-A failed pull puts the subscription in `past_due` and schedules the first step of the merchant's dunning workflow (`GET`/`PUT /dunning/workflow`; without a saved one, the default Day 1 / 3 / 5 / 7). Due steps run every `DUNNING_INTERVAL_MS` while `RECURRING_PULLS_ENABLED=true`, and when the merchant calls `POST /dunning/process`.
+A failed pull puts the subscription in `past_due` and schedules the first step of the merchant's dunning workflow (`GET`/`PUT /dunning/workflow`; without a saved one, the default Day 1 / 3 / 5 / 7). Due steps run every `DUNNING_INTERVAL_MS` while `RECURRING_PULLS_ENABLED=true`, and can also be run manually with `POST /dunning/process`.
 
 - **The pull.** A step with `retry_pull`, and always the final step, asks the recurring pull worker to charge the failed billing cycle again. It uses the same leased, locked execution row as automatic pulls: a stored transaction is checked on-chain before anything new is sent, so a cycle is never charged twice.
 - **Recovered.** If the cycle is paid, the subscription returns to `active` with `dunning_status: recovered`, and `dunning.recovered` is sent.
@@ -730,6 +738,29 @@ A failed pull puts the subscription in `past_due` and schedules the first step o
 - **Emails.** Each step's email is sent to the address the customer gave at checkout (`metadata.customer_email`). This needs the merchant's `notification_email`, plus `RESEND_API_KEY` and `NOTIFICATION_FROM_EMAIL`. Each result and webhook reports whether the email went out, and if not, why.
 - **Final attempt.** When the final pull fails, the subscription is `cancelled` (`dunning_status: exhausted`) and no further pull is made. The vault is not touched: its USDC stays the customer's. The cancellation email tells the customer this, with a link to the portal where they can close the vault. `subscription.cancelled` carries `vault: { state: "open", funds: "remain_with_customer", close_via: "customer_portal" }`.
 - **No grace discount.** The builder no longer offers one: the contract always pulls the plan's fixed amount, so a discount could not be applied. A step saved earlier as `grace_discount` runs as a recovery-link step, with copy that promises no discount.
+
+### 5e. Scheduled background workers
+
+When Supabase is configured, the backend starts the dead-letter retry, webhook TLS
+certificate, and settlement reconciliation workers. The pre-billing monitor also
+starts when both contract IDs are configured. Dunning runs on a schedule when
+recurring pulls are enabled. Each worker has an individual `*_ENABLED` switch and
+interval setting; `BACKGROUND_WORKERS_ENABLED=false` disables this group.
+
+The workers use database-backed leases in `background_worker_locks`, so only one
+API instance runs a given job at a time. Apply the
+`20261222000200_background_worker_leases.sql` migration before enabling them.
+Graceful SIGINT/SIGTERM shutdown stops timers and waits for active jobs. Successful
+run timestamps are exposed as
+`orbit_background_worker_last_success_timestamp_seconds` in `GET /metrics`.
+
+| Worker | Default interval | Purpose |
+|---|---:|---|
+| `webhook_dlq_retry` | 1 minute | Retry eligible dead-lettered webhook deliveries using the 1h / 4h / 12h / 24h schedule |
+| `webhook_ssl_monitor` | 7 days | Alert configured merchant channels about invalid or expiring webhook certificates |
+| `settlement_reconciliation` | Daily at 00:00 UTC | Generate and dispatch the previous day's settlement reports |
+| `prebilling_monitor` | 1 hour | Warn once per renewal when the subscriber's token balance or allowance is too low |
+| `dunning` | 1 hour | Execute due recovery steps through the recurring pull worker |
 
 ---
 

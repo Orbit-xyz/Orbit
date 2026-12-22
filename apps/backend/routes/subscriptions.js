@@ -5,7 +5,12 @@ const { normalizeCode } = require('../coupons');
 const { isFiatCurrency, quoteUsdcAmount } = require('../oracle');
 const { generateRecoveryLink } = require('../dunning');
 const { issueChallenge, consumeProof } = require('../wallet-proof');
-const { findOpenSubscription, alreadySubscribedBody } = require('../subscription-eligibility');
+const {
+    findOpenSubscription,
+    findOpenMerchantSubscription,
+    alreadySubscribedBody,
+    merchantVaultAlreadyExistsBody,
+} = require('../subscription-eligibility');
 const { PENDING_VAULT_STATUS } = require('../subscription-vault');
 
 const vaultTxUsedBody = Object.freeze({
@@ -104,7 +109,7 @@ const registerSubscriptionRoutes = (app, {
         // has signed nothing and no vault exists yet.
         try {
             const { data: signupPlan, error: signupPlanError } = await supabase.from('plans')
-                .select('deprecated_for_migration').eq('id', parseResult.data.plan_id).maybeSingle();
+                .select('merchant_id, deprecated_for_migration').eq('id', parseResult.data.plan_id).maybeSingle();
             if (signupPlanError) throw signupPlanError;
             if (signupPlan?.deprecated_for_migration && !parseResult.data.recovery) {
                 return res.status(409).json({ error: "This plan is closed to new signups" });
@@ -115,6 +120,13 @@ const registerSubscriptionRoutes = (app, {
             });
             const renewing = parseResult.data.recovery === true && open?.status === 'past_due';
             if (open && !renewing) return res.status(409).json(alreadySubscribedBody(open));
+            const merchantOpen = await findOpenMerchantSubscription(supabase, {
+                merchantId: signupPlan?.merchant_id,
+                wallet: parseResult.data.customer_wallet_address,
+            });
+            if (merchantOpen && merchantOpen.plan_id !== parseResult.data.plan_id) {
+                return res.status(409).json(merchantVaultAlreadyExistsBody(merchantOpen));
+            }
         } catch (err) {
             console.error("Error checking for an open subscription:", err);
             return res.status(500).json({ error: "Could not check the subscription status" });
@@ -175,6 +187,13 @@ const registerSubscriptionRoutes = (app, {
                 if (isNoRowsError(error) || !plan) return { status: 404, body: { error: "Plan not found" } };
                 if (error) throw error;
                 if (plan.deprecated_for_migration) return { status: 409, body: { error: "This plan is closed to new signups" } };
+                const merchantOpen = await findOpenMerchantSubscription(supabase, {
+                    merchantId: plan.merchant_id,
+                    wallet: customer_wallet_address,
+                });
+                if (merchantOpen && merchantOpen.plan_id !== plan_id) {
+                    return { status: 409, body: merchantVaultAlreadyExistsBody(merchantOpen) };
+                }
                 return { merchantId: plan.merchant_id };
             },
         }, async () => {

@@ -433,10 +433,11 @@ function createExchangeRateWorker({
             timer.unref?.();
             return this;
         },
-        stop() {
+        async stop() {
             if (timer) clearInterval(timer);
             timer = null;
-            return rateCache.close?.();
+            await inFlight;
+            await rateCache.close?.();
         },
     };
 }

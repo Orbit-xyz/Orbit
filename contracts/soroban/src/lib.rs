@@ -1829,6 +1829,10 @@ fn write_vault_with_limits(
     );
 
     let key = vault_key(user, merchant);
+    assert!(
+        !env.storage().persistent().has(&key),
+        "Vault already exists"
+    );
 
     let vault_data = VaultData {
         token: token.clone(),

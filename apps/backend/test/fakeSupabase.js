@@ -24,6 +24,7 @@ export function createFakeSupabase(seed = {}, { unique = {}, defaults = {} } = {
         let upsertIgnoreDuplicates = false;
         let limit = null;
         let offset = 0;
+        let countRequested = false;
 
         const matches = (row) => filters.every((f) => f(row));
         const execute = () => {
@@ -52,7 +53,7 @@ export function createFakeSupabase(seed = {}, { unique = {}, defaults = {} } = {
             let selected = rows.filter(matches);
             if (op === 'update') {
                 for (const row of selected) Object.assign(row, payload);
-                return { data: selected, error: null };
+                return { data: selected, count: countRequested ? selected.length : null, error: null };
             }
             if (op === 'delete') {
                 tables[table] = rows.filter((row) => !selected.includes(row));
@@ -82,7 +83,12 @@ export function createFakeSupabase(seed = {}, { unique = {}, defaults = {} } = {
                 upsertIgnoreDuplicates = ignoreDuplicates;
                 return builder;
             },
-            update: (patch) => { op = 'update'; payload = patch; return builder; },
+            update: (patch, options = {}) => {
+                op = 'update';
+                payload = patch;
+                countRequested = options.count === 'exact';
+                return builder;
+            },
             delete: () => { op = 'delete'; return builder; },
             eq: (path, value) => { filters.push((row) => get(row, path) === value); return builder; },
             neq: (path, value) => { filters.push((row) => get(row, path) !== value); return builder; },

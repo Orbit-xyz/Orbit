@@ -5,7 +5,17 @@ require('dotenv').config();
 const { createClient } = require('@supabase/supabase-js');
 const { registerWalletAuth } = require('./routes/wallet-auth');
 const { z } = require('zod');
-const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } = require('@stellar/stellar-sdk');
+const {
+    Account,
+    StrKey,
+    Keypair,
+    rpc,
+    Networks,
+    TransactionBuilder,
+    Contract,
+    Address,
+    scValToNative,
+} = require('@stellar/stellar-sdk');
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
 const { API_KEY_ENVIRONMENTS, API_KEY_SCOPES, issueApiKey, requireApiKey } = require('./apiKeys');
 const { authorizeMerchantRoute } = require('./permissions');
@@ -34,7 +44,12 @@ const {
     setEndpointAlertNotifier,
     verifyWebhookEndpoint,
 } = require('./webhooks');
-const { createDeliveryAlertObserver, createEndpointAlertNotifier, registerWebhookAlertRoutes } = require('./webhook-alerts');
+const {
+    createDeliveryAlertObserver,
+    createEndpointAlertNotifier,
+    createWebhookSslAlertNotifier,
+    registerWebhookAlertRoutes,
+} = require('./webhook-alerts');
 const { validateWebhookURL } = require('./webhook-security');
 const {
     DUNNING_INTERVAL_DAYS,
@@ -87,6 +102,7 @@ const {
 } = require('./price-indexation');
 const {
     createSnapshotExportWorker,
+    authenticateSnapshotOperator,
     registerSnapshotRoutes,
 } = require('./contract-state-snapshot');
 const { getDatabaseManager } = require('./db');
@@ -111,6 +127,14 @@ const { registerPaymentLinkRoutes } = require('./payment-links');
 const { checkSchemaOnStartup } = require('./migrate');
 const { createInvoiceService, registerInvoiceRoutes } = require('./invoices');
 const { createEmailDispatcher, sendSettlementReceipt } = require('./receipt-email');
+const { startBackgroundWorkers } = require('./background-workers');
+const { scanAndRetryDeadLetters } = require('./webhook-dlq-retry');
+const { auditWebhookSslEndpoints } = require('./webhook-ssl-monitor');
+const {
+    calculateMsUntilNextMidnightUtc,
+    runNightlyReconciliationJob,
+} = require('./settlement-reconciliation');
+const { runPreBillingScan } = require('./prebilling-monitor');
 const { getSharedRpcPool } = require('./rpc-pool');
 const { registerDevFundingRoutes } = require('./dev-faucet');
 const {
@@ -302,6 +326,42 @@ const getSorobanServer = (rpcUrl) => {
         return defaultRpcPool.proxy();
     }
     return new rpc.Server(rpcUrl);
+};
+
+const createPreBillingChain = ({ server, tokenAddress, contractId }) => {
+    const readTokenValue = async (method, source, args) => {
+        const tx = new TransactionBuilder(new Account(source, '0'), {
+            fee: '100',
+            networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+        })
+            .addOperation(new Contract(tokenAddress).call(method, ...args))
+            .setTimeout(30)
+            .build();
+        const simulation = await server.simulateTransaction(tx);
+        if (rpc.Api.isSimulationError(simulation)) {
+            throw new Error(`Soroban token ${method} simulation failed: ${simulation.error}`);
+        }
+        if (rpc.Api.isSimulationRestore(simulation)) {
+            throw new Error(`Soroban token ${method} simulation requires archived ledger restoration`);
+        }
+        if (!simulation.result?.retval) throw new Error(`Soroban token ${method} returned no value`);
+        return scValToNative(simulation.result.retval).toString();
+    };
+
+    return {
+        tokenAddress,
+        spender: contractId,
+        getTokenBalance: ({ account }) => readTokenValue(
+            'balance',
+            account,
+            [Address.fromString(account).toScVal()],
+        ),
+        getAllowance: ({ owner, spender }) => readTokenValue(
+            'allowance',
+            owner,
+            [Address.fromString(owner).toScVal(), Address.fromString(spender).toScVal()],
+        ),
+    };
 };
 
 // One relayer per process: its sequence cache and channel pool must be shared by all requests.
@@ -1899,7 +1959,7 @@ registerPriceIndexationRoutes(app, getSupabase, authenticateMerchant, {
     getSorobanServer,
     getFetchImpl: () => app.locals.fetchImpl || globalThis.fetch,
 });
-registerSnapshotRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
+registerSnapshotRoutes(app, getSupabase, authenticateSnapshotOperator, getSorobanServer);
 registerHealthMetrics(app, { getSupabase, getSorobanServer, rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org' });
 registerStorageHealthRoutes(app);
 // Soroban RPC sync lag (#365): GET /health and orbit_rpc_lag_ledgers. Tests inject
@@ -2053,7 +2113,7 @@ function startServer() {
             supabase: oracleSupabase,
             fetchImpl: app.locals.fetchImpl,
         });
-        app.locals.priceIndexationWorker.start(
+        app.locals.priceIndexationWorkerHandle = app.locals.priceIndexationWorker.start(
             Number(process.env.PRICE_INDEXATION_INTERVAL_MS) || undefined,
         );
 
@@ -2065,7 +2125,7 @@ function startServer() {
                 supabase: oracleSupabase,
                 contractId: process.env.ORBIT_CONTRACT_ID || process.env.SOROBAN_CONTRACT_ID,
             });
-            app.locals.snapshotExportWorker.start(
+            app.locals.snapshotExportWorkerHandle = app.locals.snapshotExportWorker.start(
                 Number(process.env.SNAPSHOT_EXPORT_INTERVAL_MS) || undefined,
             );
         }
@@ -2135,19 +2195,98 @@ function startServer() {
             app.locals.recurringPullWorker = startRecurringPullWorker(recurringPullWorker, {
                 intervalMs: Number(process.env.RECURRING_PULL_INTERVAL_MS) || undefined,
             });
-            // #488: run every merchant's due dunning steps on a schedule.
-            const dunningIntervalMs = Number(process.env.DUNNING_INTERVAL_MS) || 60 * 60 * 1000;
-            app.locals.dunningRunner = setInterval(() => {
-                processDunningRetries(oracleSupabase, {
-                    fetchImpl: app.locals.fetchImpl,
-                    requestPull: recurringPullWorker.requestPull,
-                }).catch((error) => console.error('Dunning run failed:', error.message));
-            }, dunningIntervalMs);
-            app.locals.dunningRunner.unref?.();
         }
     } else {
         console.warn("Oracle worker not started: Supabase client not initialized");
     }
+
+    const workerDefinitions = {
+        webhook_dlq_retry: {
+            enabledEnv: 'WEBHOOK_DLQ_RETRY_ENABLED',
+            intervalEnv: 'WEBHOOK_DLQ_RETRY_INTERVAL_MS',
+            intervalMs: 60 * 1000,
+            run: () => scanAndRetryDeadLetters(oracleSupabase, {
+                fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+            }),
+        },
+        webhook_ssl_monitor: {
+            enabledEnv: 'WEBHOOK_SSL_MONITOR_ENABLED',
+            intervalEnv: 'WEBHOOK_SSL_MONITOR_INTERVAL_MS',
+            intervalMs: 7 * 24 * 60 * 60 * 1000,
+            run: async () => {
+                const { data: webhooks, error } = await oracleSupabase
+                    .from('webhooks')
+                    .select('url, merchant_id')
+                    .eq('active', true);
+                if (error) throw error;
+                const notify = createWebhookSslAlertNotifier(getSupabase, {
+                    fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+                    throttleStore: rateLimitStore,
+                });
+                return auditWebhookSslEndpoints(webhooks || [], { alertNotifier: notify });
+            },
+        },
+        settlement_reconciliation: {
+            enabledEnv: 'SETTLEMENT_RECONCILIATION_ENABLED',
+            intervalEnv: 'SETTLEMENT_RECONCILIATION_INTERVAL_MS',
+            intervalMs: 24 * 60 * 60 * 1000,
+            firstDelayMs: calculateMsUntilNextMidnightUtc,
+            run: async () => {
+                const summary = await runNightlyReconciliationJob(oracleSupabase, {
+                    emailDispatcher: createEmailDispatcher({
+                        fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+                    }),
+                });
+                const failures = summary.results.filter((result) => !result.success);
+                if (failures.length) {
+                    throw new Error(`Settlement reconciliation failed for ${failures.length} merchant(s)`);
+                }
+                return summary;
+            },
+        },
+    };
+
+    if (app.locals.recurringPullRequester) {
+        workerDefinitions.dunning = {
+            enabledEnv: 'DUNNING_ENABLED',
+            intervalEnv: 'DUNNING_INTERVAL_MS',
+            intervalMs: 60 * 60 * 1000,
+            run: async () => {
+                const result = await processDunningRetries(oracleSupabase, {
+                    fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+                    requestPull: app.locals.recurringPullRequester.requestPull,
+                });
+                if (result.error) throw new Error(result.error);
+                return result;
+            },
+        };
+    }
+
+    const tokenAddress = process.env.USDC_CONTRACT_ID || process.env.TOKEN_CONTRACT_ID;
+    const contractId = process.env.ORBIT_CONTRACT_ID || process.env.SOROBAN_CONTRACT_ID;
+    if (oracleSupabase && tokenAddress && contractId) {
+        const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
+        const chain = createPreBillingChain({ server, tokenAddress, contractId });
+        workerDefinitions.prebilling_monitor = {
+            enabledEnv: 'PREBILLING_MONITOR_ENABLED',
+            intervalEnv: 'PREBILLING_MONITOR_INTERVAL_MS',
+            intervalMs: 60 * 60 * 1000,
+            run: async () => {
+                const result = await runPreBillingScan(oracleSupabase, {
+                    chain,
+                    fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+                });
+                if (result.error) throw new Error(result.error);
+                return result;
+            },
+        };
+    }
+
+    app.locals.backgroundWorkers = startBackgroundWorkers({
+        supabase: oracleSupabase,
+        definitions: workerDefinitions,
+    });
+    app.locals.dunningRunner = app.locals.backgroundWorkers.workers.get('dunning') || null;
 
     // Stellar exchange-rate worker (#303): runs independently of request
     // handling even when no database is configured, and degrades to cache or
@@ -2157,25 +2296,52 @@ function startServer() {
     getRpcLagMonitor().start();
 
     // #498: activate subscriptions whose vault was not final (or RPC was down) at checkout
+    let pendingVaultRun = null;
     const pendingVaultInterval = setInterval(() => {
-        subscriptionActivator.processPending()
-            .catch((err) => console.error('Pending vault verification failed:', err.message));
+        if (pendingVaultRun) return;
+        pendingVaultRun = subscriptionActivator.processPending()
+            .catch((err) => console.error('Pending vault verification failed:', err.message))
+            .finally(() => { pendingVaultRun = null; });
     }, Number(process.env.VAULT_VERIFICATION_INTERVAL_MS) || 60 * 1000);
     pendingVaultInterval.unref();
+    app.locals.pendingVaultWorker = {
+        async stop() {
+            clearInterval(pendingVaultInterval);
+            await pendingVaultRun;
+        },
+    };
 
     // #495: resend failed and stuck payout split transfers, at most once each
+    let payoutRetryRun = null;
     const payoutRetryInterval = setInterval(() => {
-        if (!getSupabase() || !getSplitForwarder()) return;
-        getPayoutSplitDispatcher().reconcileDistributions()
-            .catch((err) => console.error('Payout split retry failed:', err.message));
+        if (payoutRetryRun || !getSupabase() || !getSplitForwarder()) return;
+        payoutRetryRun = getPayoutSplitDispatcher().reconcileDistributions()
+            .catch((err) => console.error('Payout split retry failed:', err.message))
+            .finally(() => { payoutRetryRun = null; });
     }, Number(process.env.PAYOUT_SPLIT_RETRY_INTERVAL_MS) || 5 * 60 * 1000);
     payoutRetryInterval.unref();
+    app.locals.payoutRetryWorker = {
+        async stop() {
+            clearInterval(payoutRetryInterval);
+            await payoutRetryRun;
+        },
+    };
 
+    let usageRun = null;
     const usageInterval = setInterval(() => {
         const buffer = getUsageBuffer(), supabase = getSupabase();
-        if (buffer && supabase) rollupUsage({ buffer, supabase }).catch((err) => console.error('Usage rollup failed:', err));
+        if (usageRun || !buffer || !supabase) return;
+        usageRun = rollupUsage({ buffer, supabase })
+            .catch((err) => console.error('Usage rollup failed:', err))
+            .finally(() => { usageRun = null; });
     }, Number(process.env.USAGE_ROLLUP_INTERVAL_MS) || 300000);
     usageInterval.unref();
+    app.locals.usageWorker = {
+        async stop() {
+            clearInterval(usageInterval);
+            await usageRun;
+        },
+    };
 
     const httpServer = app.listen(PORT, () => {
         console.log(`Orbit Merchant API running on http://localhost:${PORT}`);
@@ -2183,13 +2349,29 @@ function startServer() {
     app.locals.graphqlServer.attachWebsocket(httpServer);
 
     let shuttingDown = false;
-    const shutdown = () => {
+    const shutdown = async () => {
         if (shuttingDown) return;
         shuttingDown = true;
-        app.locals.exchangeRateWorker?.stop();
-        app.locals.oracleWorker?.stop?.();
-        getRpcLagMonitor().stop();
-        httpServer.close(() => process.exit(0));
+        const stopOperations = [
+            () => app.locals.backgroundWorkers?.stop(),
+            () => app.locals.recurringPullWorker?.stop(),
+            () => app.locals.indexerWorker?.stop?.(),
+            () => app.locals.priceIndexationWorkerHandle?.stop(),
+            () => app.locals.snapshotExportWorkerHandle?.stop(),
+            () => app.locals.oracleWorker?.stop?.(),
+            () => app.locals.exchangeRateWorker?.stop(),
+            () => getRpcLagMonitor().stop(),
+            () => app.locals.domainVerificationWorker?.stop?.(),
+            () => app.locals.pendingVaultWorker?.stop(),
+            () => app.locals.payoutRetryWorker?.stop(),
+            () => app.locals.usageWorker?.stop(),
+        ];
+        const results = await Promise.allSettled(stopOperations.map((stop) => stop()));
+        for (const result of results) {
+            if (result.status === 'rejected') console.error('Background worker shutdown failed:', result.reason);
+        }
+        await new Promise((resolve) => httpServer.close(resolve));
+        process.exit(0);
     };
     process.once('SIGTERM', shutdown);
     process.once('SIGINT', shutdown);

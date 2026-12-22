@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -203,6 +203,11 @@ const createInMemoryRecoverySupabase = (apiKeyRow = null) => {
 describe('Contract State Snapshot Backup & Disaster Recovery Sync (#185)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.stubEnv('SNAPSHOT_OPERATOR_TOKEN', 'test-snapshot-operator-token-0123456789');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('exports persistent vaults (XDR & structured), plan catalogs, and admin configs with a valid SHA-256 checksum', async () => {
@@ -501,9 +506,18 @@ describe('Contract State Snapshot Backup & Disaster Recovery Sync (#185)', () =>
       }),
     };
 
+    const merchantRes = await request(app)
+      .post('/snapshots/restore')
+      .set('Authorization', apiKey.header)
+      .send({ snapshot: {} });
+    expect(merchantRes.status).toBe(401);
+    expect((await request(app).get('/snapshots').set('Authorization', apiKey.header)).status).toBe(401);
+    expect((await request(app).post('/snapshots/export').set('Authorization', apiKey.header).send({})).status).toBe(401);
+
+    const operatorAuthorization = 'Bearer test-snapshot-operator-token-0123456789';
     const exportRes = await request(app)
       .post('/snapshots/export')
-      .set('Authorization', apiKey.header)
+      .set('Authorization', operatorAuthorization)
       .send({
         contract_id: CONTRACT_ID,
         plan_ids: ['plan_enterprise'],
@@ -516,7 +530,7 @@ describe('Contract State Snapshot Backup & Disaster Recovery Sync (#185)', () =>
     // Restore valid snapshot via HTTP endpoint
     const restoreRes = await request(app)
       .post('/snapshots/restore')
-      .set('Authorization', apiKey.header)
+      .set('Authorization', operatorAuthorization)
       .send({ snapshot: exportRes.body.snapshot });
 
     expect(restoreRes.status).toBe(200);
@@ -530,7 +544,7 @@ describe('Contract State Snapshot Backup & Disaster Recovery Sync (#185)', () =>
     };
     const badRes = await request(app)
       .post('/snapshots/restore')
-      .set('Authorization', apiKey.header)
+      .set('Authorization', operatorAuthorization)
       .send({ snapshot: tamperedSnapshot });
 
     expect(badRes.status).toBe(422);

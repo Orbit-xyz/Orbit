@@ -52,7 +52,8 @@ const checkOnChainLiquidity = async (chain, { subscriber, tokenAddress, spender,
  * allowance, not only from failed pulls. Amounts stay in raw token units, as
  * strings. A failed write is logged and does not stop the scan.
  */
-const recordLiquiditySnapshot = async (supabase, sub, risk, now) => {
+const recordLiquiditySnapshot = async (supabase, sub, risk, now, warnedForBillingDate = null) => {
+  const previousWarningDate = sub.metadata?.liquidity?.warning_for_billing_date;
   const liquidity = {
     balance: risk.balance,
     allowance: risk.allowance,
@@ -60,6 +61,9 @@ const recordLiquiditySnapshot = async (supabase, sub, risk, now) => {
     low_balance: risk.lowBalance,
     allowance_expiring: risk.allowanceExpiring,
     checked_at: now.toISOString(),
+    ...((warnedForBillingDate || previousWarningDate === sub.next_billing_date)
+      ? { warning_for_billing_date: warnedForBillingDate || previousWarningDate }
+      : {}),
   };
   try {
     const { error } = await supabase
@@ -129,6 +133,7 @@ const runPreBillingScan = async (supabase, {
     await recordLiquiditySnapshot(supabase, sub, risk, now);
 
     if (!risk.lowBalance && !risk.allowanceExpiring) continue;
+    if (sub.metadata?.liquidity?.warning_for_billing_date === sub.next_billing_date) continue;
 
     const link = buildLinks(sub, { baseUrl });
     const events = [];
@@ -143,6 +148,7 @@ const runPreBillingScan = async (supabase, {
       await dispatchWebhookEvent(supabase, { ...event, fetchImpl });
       warnings.push({ subscription_id: sub.id, ...event.payload });
     }
+    await recordLiquiditySnapshot(supabase, sub, risk, now, sub.next_billing_date);
   }
 
   return { processed: renewals.length, warnings };

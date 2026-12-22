@@ -169,9 +169,7 @@ async function getOrCreateUserDek(supabase, merchantId, customerWallet) {
         .eq('subject_hash', subjectHash)
         .maybeSingle();
 
-    if (selectErr && !selectErr.message.includes('relation') && !selectErr.message.includes('does not exist')) {
-        throw selectErr;
-    }
+    if (selectErr) throw selectErr;
 
     if (existing) {
         if (existing.status === 'shredded' || !existing.encrypted_dek) {
@@ -196,8 +194,11 @@ async function getOrCreateUserDek(supabase, merchantId, customerWallet) {
     };
     const { error: insertErr } = await supabase.from('user_encryption_keys').insert({ ...baseRow, key_id: keyId });
     if (insertErr) {
-        // Fallback for schemas without key_id column / lightweight test envs
-        await supabase.from('user_encryption_keys').insert(baseRow).catch(() => {});
+        const missingKeyIdColumn = ['42703', 'PGRST204'].includes(insertErr.code) &&
+            /key_id/i.test(insertErr.message || '');
+        if (!missingKeyIdColumn) throw insertErr;
+        const { error: fallbackError } = await supabase.from('user_encryption_keys').insert(baseRow);
+        if (fallbackError) throw fallbackError;
     }
 
     return newDek;
@@ -209,15 +210,16 @@ async function getOrCreateUserDek(supabase, merchantId, customerWallet) {
 async function destroyUserDek(supabase, merchantId, customerWallet) {
     const subjectHash = computeSubjectHash(merchantId, customerWallet);
 
-    // Overwrite with random garbage first, then nullify to prevent any forensic recovery
+    // Overwrite with random garbage first, then nullify to prevent any forensic recovery.
     const tombstoneGarbage = crypto.randomBytes(32).toString('hex');
-    await supabase.from('user_encryption_keys').update({
+    const { error: overwriteErr } = await supabase.from('user_encryption_keys').update({
         encrypted_dek: tombstoneGarbage,
         iv: null,
         auth_tag: null,
         status: 'shredded',
         shredded_at: new Date().toISOString(),
-    }).eq('merchant_id', merchantId).eq('subject_hash', subjectHash).catch(() => {});
+    }).eq('merchant_id', merchantId).eq('subject_hash', subjectHash);
+    if (overwriteErr) throw overwriteErr;
 
     // Final purge of key material
     const { error } = await supabase.from('user_encryption_keys').update({
@@ -226,11 +228,8 @@ async function destroyUserDek(supabase, merchantId, customerWallet) {
         auth_tag: null,
         status: 'shredded',
         shredded_at: new Date().toISOString(),
-    }).eq('merchant_id', merchantId).eq('subject_hash', subjectHash).catch(() => ({ error: null }));
-
-    if (error && !error.message?.includes('does not exist')) {
-        console.warn('Notice on destroying user DEK:', error.message);
-    }
+    }).eq('merchant_id', merchantId).eq('subject_hash', subjectHash);
+    if (error) throw error;
 
     return true;
 }
@@ -262,13 +261,13 @@ async function executeErasureRequest({
     if (surveyError) throw surveyError;
 
     // 1. Check idempotency: Return existing certificate if already shredded
-    const { data: existingCert } = await supabase
+    const { data: existingCert, error: certLookupErr } = await supabase
         .from('compliance_deletion_certificates')
         .select('*')
         .eq('merchant_id', merchantId)
         .eq('subject_hash', subjectHash)
-        .maybeSingle()
-        .catch(() => ({ data: null }));
+        .maybeSingle();
+    if (certLookupErr) throw certLookupErr;
 
     if (existingCert && existingCert.certificate_data) {
         return {
@@ -278,9 +277,6 @@ async function executeErasureRequest({
         };
     }
 
-    // 2. Destroy the user's DEK irreversibly
-    await destroyUserDek(supabase, merchantId, customerWalletAddress);
-
     const counts = {
         subscriptions: 0,
         auditLogs: 0,
@@ -288,52 +284,55 @@ async function executeErasureRequest({
     };
 
     // 3. Anonymize Subscriptions: replace wallet with pseudonym, wipe PII metadata, cancel status
-    const { data: subRows } = await supabase
+    const { data: subRows, error: subLookupErr } = await supabase
         .from('subscriptions')
         .select('id, plans!inner(merchant_id)')
         .eq('customer_wallet_address', customerWalletAddress)
-        .eq('plans.merchant_id', merchantId)
-        .catch(() => ({ data: [] }));
+        .eq('plans.merchant_id', merchantId);
+    if (subLookupErr) throw subLookupErr;
 
     if (subRows && subRows.length > 0) {
         const subIds = subRows.map((s) => s.id);
-        const { count } = await supabase
+        const { count, error: subUpdateErr } = await supabase
             .from('subscriptions')
             .update({
                 customer_wallet_address: pseudonym,
                 status: 'cancelled',
                 metadata: {},
-            })
-            .in('id', subIds)
-            .catch(() => ({ count: subRows.length }));
+            }, { count: 'exact' })
+            .in('id', subIds);
+        if (subUpdateErr) throw subUpdateErr;
         counts.subscriptions = count ?? subRows.length;
     }
 
     // 4. Anonymize Audit Logs: redact actor and mask IP
-    const { count: auditCount } = await supabase
+    const { count: auditCount, error: auditErr } = await supabase
         .from('audit_logs')
         .update({
             actor_address: pseudonym,
             ip_address: '0.0.0.0',
             changes_before: null,
             changes_after: null,
-        })
+        }, { count: 'exact' })
         .eq('merchant_id', merchantId)
-        .eq('actor_address', customerWalletAddress)
-        .catch(() => ({ count: 0 }));
+        .eq('actor_address', customerWalletAddress);
+    if (auditErr) throw auditErr;
     counts.auditLogs = auditCount ?? 0;
 
     // 5. Anonymize Financial Records (payment_transactions):
     // Preserves amounts, tx_hash, settled_at, status, plan_id, while anonymizing customer wallet
-    const { count: txCount } = await supabase
+    const { count: txCount, error: txErr } = await supabase
         .from('payment_transactions')
         .update({
             customer_wallet_address: pseudonym,
-        })
+        }, { count: 'exact' })
         .eq('merchant_id', merchantId)
-        .eq('customer_wallet_address', customerWalletAddress)
-        .catch(() => ({ count: 0 }));
+        .eq('customer_wallet_address', customerWalletAddress);
+    if (txErr) throw txErr;
     counts.paymentTransactions = txCount ?? 0;
+
+    // Destroy the key only after every identifying record was anonymized.
+    await destroyUserDek(supabase, merchantId, customerWalletAddress);
 
     // 6. Generate tamper-evident compliance deletion certificate
     const shreddedAt = new Date().toISOString();
@@ -356,14 +355,15 @@ async function executeErasureRequest({
     const signature = signCertificate(certificate);
 
     // Save certificate
-    await supabase.from('compliance_deletion_certificates').insert({
+    const { error: certificateErr } = await supabase.from('compliance_deletion_certificates').insert({
         id: certificateId,
         merchant_id: merchantId,
         subject_hash: subjectHash,
         certificate_data: certificate,
         signature,
         created_at: shreddedAt,
-    }).catch(() => {});
+    });
+    if (certificateErr) throw certificateErr;
 
     return {
         idempotent: false,

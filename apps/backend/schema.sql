@@ -73,6 +73,14 @@ CREATE TABLE billing_locks (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
+-- Cross-instance lease for scheduled backend workers.
+CREATE TABLE background_worker_locks (
+    worker_name TEXT PRIMARY KEY,
+    lock_token UUID NOT NULL,
+    locked_until TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
 -- 6. API Keys Table
 -- Merchant API credentials. Keys are formatted orb_<live|test>_<64 hex chars>; only
 -- the SHA-256 hex digest of the full key is stored, the secret itself is shown to the
@@ -374,6 +382,64 @@ BEGIN
 END;
 $$;
 
+-- Acquires a lease for one named background worker across all API instances.
+CREATE OR REPLACE FUNCTION acquire_background_worker_lock(
+    p_worker_name TEXT,
+    p_lock_token UUID,
+    p_ttl_seconds INTEGER
+) RETURNS BOOLEAN
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    v_acquired BOOLEAN;
+BEGIN
+    INSERT INTO background_worker_locks (worker_name, lock_token, locked_until)
+    VALUES (p_worker_name, p_lock_token, NOW() + make_interval(secs => GREATEST(p_ttl_seconds, 1)))
+    ON CONFLICT (worker_name) DO UPDATE
+        SET lock_token = EXCLUDED.lock_token,
+            locked_until = EXCLUDED.locked_until,
+            updated_at = NOW()
+        WHERE background_worker_locks.locked_until <= NOW()
+    RETURNING TRUE INTO v_acquired;
+
+    RETURN COALESCE(v_acquired, FALSE);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION renew_background_worker_lock(
+    p_worker_name TEXT,
+    p_lock_token UUID,
+    p_ttl_seconds INTEGER
+) RETURNS BOOLEAN
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    UPDATE background_worker_locks
+       SET locked_until = NOW() + make_interval(secs => GREATEST(p_ttl_seconds, 1)),
+           updated_at = NOW()
+     WHERE worker_name = p_worker_name
+       AND lock_token = p_lock_token
+       AND locked_until > NOW();
+
+    RETURN FOUND;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION release_background_worker_lock(
+    p_worker_name TEXT,
+    p_lock_token UUID
+) RETURNS BOOLEAN
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    DELETE FROM background_worker_locks
+     WHERE worker_name = p_worker_name
+       AND lock_token = p_lock_token;
+
+    RETURN FOUND;
+END;
+$$;
+
 -- Housekeeping: delete expired idempotency keys and stale billing leases.
 -- Schedule with pg_cron, e.g. SELECT cron.schedule('purge-idempotency', '0 * * * *', 'SELECT purge_expired_idempotency_keys()');
 CREATE OR REPLACE FUNCTION purge_expired_idempotency_keys() RETURNS INTEGER
@@ -394,6 +460,9 @@ $$;
 REVOKE EXECUTE ON FUNCTION claim_idempotency_key(UUID, VARCHAR, VARCHAR, VARCHAR, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
 REVOKE EXECUTE ON FUNCTION acquire_billing_lock(UUID, UUID, INTEGER) FROM PUBLIC, anon, authenticated;
 REVOKE EXECUTE ON FUNCTION release_billing_lock(UUID, UUID) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION acquire_background_worker_lock(TEXT, UUID, INTEGER) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION renew_background_worker_lock(TEXT, UUID, INTEGER) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION release_background_worker_lock(TEXT, UUID) FROM PUBLIC, anon, authenticated;
 REVOKE EXECUTE ON FUNCTION purge_expired_idempotency_keys() FROM PUBLIC, anon, authenticated;
 
 -- 11. Relayer Fee Usage Table
@@ -484,6 +553,7 @@ ALTER TABLE plans ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE billing_locks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE background_worker_locks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE api_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webhooks ENABLE ROW LEVEL SECURITY;
