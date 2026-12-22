@@ -1,3 +1,4 @@
+const { sendServerError } = require('./server-error');
 // Automated smart contract state snapshot backup and disaster recovery sync (#185)
 //
 // Exports persistent Soroban contract state (`VaultKey`, `PlanKey`, and contract
@@ -744,10 +745,33 @@ const restoreDatabaseFromSnapshot = async ({
             restoredPlans.push(createdPlan || syntheticPlanRecord);
         }
 
-        const subscriptionId = deterministicUuid(
+        // Only one open subscription per plan and wallet may exist (#499); cancelled
+        // rows are history. Restore into the open row when there is one.
+        const { data: openRows, error: openError } = await supabase
+            .from('subscriptions')
+            .select('id')
+            .eq('plan_id', planId)
+            .eq('customer_wallet_address', String(vault.user))
+            .neq('status', 'cancelled')
+            .limit(1);
+        if (openError) throw openError;
+        const openId = Array.isArray(openRows) ? openRows[0]?.id : openRows?.id;
+        let subscriptionId = openId || deterministicUuid(
             'orbit-subscription',
             `${planId}:${vault.user}`,
         );
+        if (!openId) {
+            // Never overwrite, and so reopen, a cancelled subscription kept as history
+            const { data: taken, error: takenError } = await supabase
+                .from('subscriptions').select('id, status').eq('id', subscriptionId).maybeSingle();
+            if (takenError) throw takenError;
+            if (taken) {
+                subscriptionId = deterministicUuid(
+                    'orbit-subscription',
+                    `${planId}:${vault.user}:${decodedSnapshot.snapshot_id}`,
+                );
+            }
+        }
         const subscriptionRecord = {
             id: subscriptionId,
             plan_id: planId,
@@ -768,7 +792,7 @@ const restoreDatabaseFromSnapshot = async ({
 
         const { data: upsertedSub, error: subError } = await supabase
             .from('subscriptions')
-            .upsert(subscriptionRecord, { onConflict: 'plan_id,customer_wallet_address' })
+            .upsert(subscriptionRecord, { onConflict: 'id' })
             .select()
             .single();
         if (subError) throw subError;
@@ -939,7 +963,7 @@ const registerSnapshotRoutes = (app, getSupabase, authenticateMerchant, getSorob
             const result = await worker.runOnce();
             return res.status(201).json(result);
         } catch (err) {
-            return res.status(500).json({ error: err.message });
+            return sendServerError(res, err);
         }
     });
 
@@ -970,7 +994,7 @@ const registerSnapshotRoutes = (app, getSupabase, authenticateMerchant, getSorob
                     actual_checksum: err.actualChecksum,
                 });
             }
-            return res.status(500).json({ error: err.message });
+            return sendServerError(res, err);
         }
     });
 
@@ -986,7 +1010,7 @@ const registerSnapshotRoutes = (app, getSupabase, authenticateMerchant, getSorob
             )
             .order('captured_at', { ascending: false })
             .limit(50);
-        if (error) return res.status(500).json({ error: error.message });
+        if (error) return sendServerError(res, error);
         return res.status(200).json({ snapshots: data ?? [] });
     });
 };

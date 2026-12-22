@@ -14,17 +14,20 @@ import {
 
 test('the default workflow is Day 1, 3, 5, 7 and ends with a final attempt', () => {
   assert.deepEqual(DEFAULT_DUNNING_STEPS.map((s) => s.day), [1, 3, 5, 7]);
-  assert.equal(DEFAULT_DUNNING_STEPS[2].grace_discount_pct, 10);
+  assert.ok(DEFAULT_DUNNING_STEPS.every((s) => s.step_type !== 'grace_discount'));
   assert.equal(DEFAULT_DUNNING_STEPS.at(-1).step_type, 'final_attempt');
   assert.deepEqual(validateDunningSteps(DEFAULT_DUNNING_STEPS), []);
 });
 
-test('validation enforces increasing days, discount range, placeholders and a final attempt', () => {
+test('validation enforces increasing days, a pulling final attempt, placeholders and a final attempt', () => {
   const steps = updateDunningStep(DEFAULT_DUNNING_STEPS, 1, { day: 1 });
   assert.ok(validateDunningSteps(steps).some((m) => m.includes('must run after step 1')));
 
-  const badDiscount = updateDunningStep(DEFAULT_DUNNING_STEPS, 2, { grace_discount_pct: 140 });
-  assert.ok(validateDunningSteps(badDiscount).some((m) => m.includes('grace discount')));
+  const finalWithoutPull = updateDunningStep(DEFAULT_DUNNING_STEPS, 3, { retry_pull: false });
+  assert.ok(validateDunningSteps(finalWithoutPull).some((m) => m.includes('must retry the payment')));
+
+  const discountPlaceholder = updateDunningStep(DEFAULT_DUNNING_STEPS, 2, { email_body: 'Save {{discount_pct}}%' });
+  assert.ok(validateDunningSteps(discountPlaceholder).some((m) => m.includes('discount_pct')));
 
   const badPlaceholder = updateDunningStep(DEFAULT_DUNNING_STEPS, 0, { email_body: 'Pay {{card_number}}' });
   assert.ok(validateDunningSteps(badPlaceholder).some((m) => m.includes('card_number')));

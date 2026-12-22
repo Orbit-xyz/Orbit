@@ -3829,165 +3829,8 @@ fn test_merkle_payroll_requires_sender_auth() {
 // ----------------------------------------------------------------------------
 // YIELD-BEARING COLLATERAL STRATEGY TESTS (#176)
 // ----------------------------------------------------------------------------
-
-// Mock lending pool contract for testing
-#[contract]
-pub struct MockLendingPool;
-
-#[contractimpl]
-impl MockLendingPool {
-    pub fn supply(_env: Env, _token: Address, _amount: i128, _from: Address) {
-        // Mock supply - funds are tracked by the contract itself
-    }
-
-    pub fn withdraw(_env: Env, _token: Address, amount: i128, _to: Address) -> i128 {
-        // Mock withdraw - return slightly more than requested (simulating yield)
-        amount + (amount / 100) // 1% yield
-    }
-
-    pub fn balance_of(_env: Env, _token: Address, _account: Address) -> i128 {
-        1000_0000000 // Mock balance
-    }
-}
-
-#[test]
-fn test_configure_yield_strategy() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token_address = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-
-    let pool_id = env.register(MockLendingPool, ());
-
-    let contract_id = env.register(OrbitContract, ());
-    let orbit_client = OrbitContractClient::new(&env, &contract_id);
-
-    orbit_client.configure_yield_strategy(
-        &admin,
-        &pool_id,
-        &token_address,
-        &10_0000000, // 10 token liquidity buffer
-    );
-
-    let config = orbit_client.get_yield_strategy();
-    assert!(config.is_some());
-    let config = config.unwrap();
-    assert_eq!(config.token, token_address);
-    assert_eq!(config.liquidity_buffer, 10_0000000);
-    assert_eq!(config.total_deployed, 0);
-}
-
-#[test]
-fn test_deploy_idle_capital() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token_address = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let _token_client = TokenClient::new(&env, &token_address);
-    let token_admin_client = StellarAssetClient::new(&env, &token_address);
-
-    let pool_id = env.register(MockLendingPool, ());
-    let contract_id = env.register(OrbitContract, ());
-    let orbit_client = OrbitContractClient::new(&env, &contract_id);
-
-    // Configure yield strategy with 10 token buffer
-    orbit_client.configure_yield_strategy(&admin, &pool_id, &token_address, &10_0000000);
-
-    // Mint 50 tokens to the contract (simulating escrow deposits)
-    token_admin_client.mint(&contract_id, &50_0000000);
-
-    // Deploy excess capital (50 - 10 = 40 should be deployed)
-    orbit_client.deploy_idle_capital(&token_address);
-
-    let config = orbit_client.get_yield_strategy().unwrap();
-    assert_eq!(config.total_deployed, 40_0000000);
-}
-
-#[test]
-fn test_redeem_yield_principal() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token_address = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let token_admin_client = StellarAssetClient::new(&env, &token_address);
-
-    let pool_id = env.register(MockLendingPool, ());
-    let contract_id = env.register(OrbitContract, ());
-    let orbit_client = OrbitContractClient::new(&env, &contract_id);
-
-    orbit_client.configure_yield_strategy(&admin, &pool_id, &token_address, &10_0000000);
-    token_admin_client.mint(&contract_id, &50_0000000);
-    orbit_client.deploy_idle_capital(&token_address);
-
-    // Redeem 20 tokens (will get 20 + 1% = 20.2 due to mock yield)
-    orbit_client.redeem_yield_principal(&token_address, &20_0000000);
-
-    let config = orbit_client.get_yield_strategy().unwrap();
-    assert_eq!(config.total_deployed, 20_0000000); // 40 - 20 = 20 remaining deployed
-}
-
-#[test]
-fn test_emergency_unwind_yield() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token_address = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let token_admin_client = StellarAssetClient::new(&env, &token_address);
-
-    let pool_id = env.register(MockLendingPool, ());
-    let contract_id = env.register(OrbitContract, ());
-    let orbit_client = OrbitContractClient::new(&env, &contract_id);
-
-    orbit_client.configure_yield_strategy(&admin, &pool_id, &token_address, &10_0000000);
-    token_admin_client.mint(&contract_id, &50_0000000);
-    orbit_client.deploy_idle_capital(&token_address);
-
-    // Emergency unwind all funds
-    orbit_client.emergency_unwind_yield(&admin);
-
-    let config = orbit_client.get_yield_strategy().unwrap();
-    assert_eq!(config.total_deployed, 0);
-}
-
-#[test]
-#[should_panic(expected = "No excess capital to deploy")]
-fn test_deploy_fails_when_no_excess() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token_address = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let token_admin_client = StellarAssetClient::new(&env, &token_address);
-
-    let pool_id = env.register(MockLendingPool, ());
-    let contract_id = env.register(OrbitContract, ());
-    let orbit_client = OrbitContractClient::new(&env, &contract_id);
-
-    orbit_client.configure_yield_strategy(&admin, &pool_id, &token_address, &50_0000000);
-    // Mint exactly the buffer amount - no excess to deploy
-    token_admin_client.mint(&contract_id, &50_0000000);
-
-    orbit_client.deploy_idle_capital(&token_address);
-}
+// Covered in `test_yield_strategy.rs` (#491) with a pool that really moves
+// tokens and without mocking every signature.
 
 // ----------------------------------------------------------------------------
 // ISSUE #212: COMPETITIVE BOUNTY COMMIT-REVEAL
@@ -4608,10 +4451,127 @@ fn test_recurring_loyalty_discount_unlocks_after_completed_cycles() {
 
     assert_eq!(token_client.balance(&merchant), 295);
     assert_eq!(
-        orbit.get_vault(&user, &merchant).unwrap().settled_cycle_count,
+        orbit
+            .get_vault(&user, &merchant)
+            .unwrap()
+            .settled_cycle_count,
         3
     );
 }
+
+#[test]
+fn test_funds_pulled_event_reports_discounted_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&user, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    token_client.approve(&user, &contract_id, &1_000, &2_000_000);
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+    orbit.configure_vault_loyalty_schedule(
+        &user,
+        &merchant,
+        &soroban_sdk::vec![
+            &env,
+            LoyaltyDiscountTier {
+                cycle_count: 1,
+                discount_bps: 2000,
+            },
+        ],
+    );
+
+    env.ledger().set_timestamp(1_000);
+    orbit.pull_funds(&user, &merchant); // full price, reaches 1 completed cycle
+    let merchant_after_first = token_client.balance(&merchant);
+    assert_eq!(merchant_after_first, 100);
+
+    env.ledger().set_timestamp(1_100);
+    orbit.pull_funds(&user, &merchant); // discounted 20%
+    let merchant_after_second = token_client.balance(&merchant);
+    assert_eq!(merchant_after_second, 180);
+
+    let pull_topics = soroban_sdk::vec![
+        &env,
+        Symbol::new(&env, "funds_pulled").to_val(),
+        user.clone().to_val(),
+        merchant.clone().to_val(),
+    ];
+    let pull_data = (80i128, 1_100u64).into_val(&env);
+    let expected = soroban_sdk::vec![&env, (contract_id.clone(), pull_topics, pull_data)];
+    let all = env.events().all().filter_by_contract(&contract_id);
+    let mut found = false;
+    let mut i = 0;
+    while i < all.len() {
+        let ev = all.get(i).unwrap();
+        if ev == expected.get(0).unwrap() {
+            found = true;
+        }
+        i += 1;
+    }
+    assert!(found);
+}
+
+#[test]
+fn test_funds_pulled_event_reports_stake_discount_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&user, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    let tiers = soroban_sdk::vec![
+        &env,
+        LoyaltyTier {
+            min_lock_amount: 50,
+            discount_bps: 2000,
+        },
+    ];
+    orbit.configure_loyalty_tiers(&merchant, &tiers);
+    token_client.approve(&user, &contract_id, &1_000, &2_000_000);
+    orbit.stake_loyalty_tokens(&user, &token, &50, &10_000);
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+
+    env.ledger().set_timestamp(1_000);
+    orbit.pull_funds(&user, &merchant);
+
+    assert_eq!(token_client.balance(&merchant), 80);
+    let pull_topics = soroban_sdk::vec![
+        &env,
+        Symbol::new(&env, "funds_pulled").to_val(),
+        user.clone().to_val(),
+        merchant.clone().to_val(),
+    ];
+    let pull_data = (80i128, 1_000u64).into_val(&env);
+    let expected = soroban_sdk::vec![&env, (contract_id.clone(), pull_topics, pull_data)];
+    let all = env.events().all().filter_by_contract(&contract_id);
+    let mut found = false;
+    let mut i = 0;
+    while i < all.len() {
+        let ev = all.get(i).unwrap();
+        if ev == expected.get(0).unwrap() {
+            found = true;
+        }
+        i += 1;
+    }
+    assert!(found);
+}
+
+
 
 #[test]
 #[should_panic]
@@ -5534,7 +5494,9 @@ fn test_mutual_escrow_settlement_full_refund() {
     assert_eq!(escrow.released_amount, 1_000);
 
     // Cannot settle again
-    assert!(orbit.try_mutual_escrow_settlement(&escrow_id, &1_000, &0).is_err());
+    assert!(orbit
+        .try_mutual_escrow_settlement(&escrow_id, &1_000, &0)
+        .is_err());
 }
 
 #[test]
@@ -5616,8 +5578,12 @@ fn test_mutual_escrow_settlement_partial_split_and_balance_conservation() {
 
     // Balance conservation: remaining balance is 500. Split total must equal 500.
     // If sum is 499 or 501, it must fail!
-    assert!(orbit.try_mutual_escrow_settlement(&escrow_id, &250, &200).is_err());
-    assert!(orbit.try_mutual_escrow_settlement(&escrow_id, &300, &300).is_err());
+    assert!(orbit
+        .try_mutual_escrow_settlement(&escrow_id, &250, &200)
+        .is_err());
+    assert!(orbit
+        .try_mutual_escrow_settlement(&escrow_id, &300, &300)
+        .is_err());
 
     // Valid partial split: employer 200, contractor 300
     orbit.mutual_escrow_settlement(&escrow_id, &200, &300);
@@ -5643,6 +5609,8 @@ fn test_mutual_escrow_settlement_bypasses_dispute_and_arbiter() {
     let token_admin_client = StellarAssetClient::new(&env, &token_address);
 
     token_admin_client.mint(&employer, &1_000);
+    // Covers the 5% dispute bond (#373)
+    token_admin_client.mint(&contractor, &50);
 
     let contract_id = env.register(OrbitContract, ());
     let orbit = OrbitContractClient::new(&env, &contract_id);
@@ -5671,7 +5639,9 @@ fn test_mutual_escrow_settlement_bypasses_dispute_and_arbiter() {
     assert_eq!(escrow.status, MilestoneEscrowStatus::SettledMutual);
 
     // Later arbiter resolution is blocked
-    assert!(orbit.try_resolve_dispute(&arbiter, &escrow_id, &500, &500).is_err());
+    assert!(orbit
+        .try_resolve_dispute(&arbiter, &escrow_id, &500, &500)
+        .is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -5742,7 +5712,8 @@ fn test_prune_vault_expired_and_exhausted_is_pruned() {
     orbit.pull_funds(&user, &merchant);
 
     // Advance sequence past expiration_ledger + 172,800
-    env.ledger().set_sequence_number(expiration_ledger + PRUNE_EXPIRATION_THRESHOLD_LEDGERS + 1);
+    env.ledger()
+        .set_sequence_number(expiration_ledger + PRUNE_EXPIRATION_THRESHOLD_LEDGERS + 1);
 
     orbit.prune_vault(&user, &merchant, &caller);
     assert!(orbit.get_vault(&user, &merchant).is_none());
@@ -5848,7 +5819,9 @@ fn test_batch_disburse_multisig_threshold_and_replay_prevention() {
             signature: sig1.clone(),
         },
     ];
-    assert!(orbit.try_batch_disburse_multisig(&batch_id, &single_sig).is_err());
+    assert!(orbit
+        .try_batch_disburse_multisig(&batch_id, &single_sig)
+        .is_err());
 
     // 2. Duplicate signatures revert
     let dup_sigs = soroban_sdk::vec![
@@ -5862,7 +5835,9 @@ fn test_batch_disburse_multisig_threshold_and_replay_prevention() {
             signature: sig1.clone(),
         },
     ];
-    assert!(orbit.try_batch_disburse_multisig(&batch_id, &dup_sigs).is_err());
+    assert!(orbit
+        .try_batch_disburse_multisig(&batch_id, &dup_sigs)
+        .is_err());
 
     // 3. Unauthorized signer reverts
     let bad_sigs = soroban_sdk::vec![
@@ -5876,7 +5851,9 @@ fn test_batch_disburse_multisig_threshold_and_replay_prevention() {
             signature: sig_outsider.clone(),
         },
     ];
-    assert!(orbit.try_batch_disburse_multisig(&batch_id, &bad_sigs).is_err());
+    assert!(orbit
+        .try_batch_disburse_multisig(&batch_id, &bad_sigs)
+        .is_err());
 
     // 4. Valid 2-of-3 signatures submitted by a third-party relayer succeeds atomically!
     let valid_sigs = soroban_sdk::vec![
@@ -5899,7 +5876,9 @@ fn test_batch_disburse_multisig_threshold_and_replay_prevention() {
     assert_eq!(token_client.balance(&sender), 300); // 1000 - 700
 
     // 5. Replay attempt reverts because nonce was consumed and proposal was executed!
-    assert!(orbit.try_batch_disburse_multisig(&batch_id, &valid_sigs).is_err());
+    assert!(orbit
+        .try_batch_disburse_multisig(&batch_id, &valid_sigs)
+        .is_err());
 }
 
 #[test]

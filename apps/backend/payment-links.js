@@ -1,7 +1,14 @@
 const { z } = require('zod');
+
+const httpsUrl = (message) =>
+  z.string().trim().url().max(2048).refine(value => value.startsWith('https://'), message);
+
 const createSchema = z.object({
   plan_id: z.string().uuid(),
   title: z.string().trim().min(1).max(140),
+  headline: z.string().trim().max(160).optional().nullable(),
+  logo_url: httpsUrl('HTTPS logo URL required').optional().nullable(),
+  terms_url: httpsUrl('HTTPS terms URL required').optional().nullable(),
   cta_text: z.string().trim().min(1).max(80).default('Pay with USDC'),
   accent_color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#111827'),
   redirect_url: z.string().url().refine(value => value.startsWith('https://'), 'HTTPS redirect required').optional().nullable(),
@@ -42,7 +49,7 @@ function registerPaymentLinkRoutes(app, getSupabase, authenticateMerchant) {
     if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(404).json({ error: 'Payment link not found' });
     const db = getSupabase();
     if (!db) return res.status(503).json({ error: 'Database unavailable' });
-    const { data, error } = await db.from('payment_links').select('id,plan_id,title,cta_text,accent_color,redirect_url,collect_email,collect_discord,active,plans!inner(id,name,usdc_amount,interval_seconds,currency,active,merchants(name,wallet_address,active))').eq('id', req.params.id).eq('active', true).single();
+    const { data, error } = await db.from('payment_links').select('id,plan_id,title,headline,logo_url,terms_url,cta_text,accent_color,redirect_url,collect_email,collect_discord,active,plans!inner(id,name,usdc_amount,interval_seconds,currency,active,merchants(name,wallet_address,active))').eq('id', req.params.id).eq('active', true).single();
     if (error || !data) return res.status(404).json({ error: 'Payment link not found' });
     res.json({ link: data });
   });

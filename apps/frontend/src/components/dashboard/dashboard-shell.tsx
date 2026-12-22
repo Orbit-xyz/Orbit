@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -64,6 +64,11 @@ import { NotificationDrawer } from "./drawers/notification-drawer";
 import { WalletPopover } from "@/components/layout/wallet-popover";
 import { NotificationToasts } from "./notification-toasts";
 import { DOCS_URL } from "@/lib/links";
+import { isDemoModeSession } from "@/lib/demo-mode";
+import { ORBIT_API_URL, fetchPlans } from "@/lib/api";
+import { getWalletAdapter } from "@/lib/wallet-adapters";
+import { Horizon, TransactionBuilder } from "@stellar/stellar-sdk";
+import { HORIZON_URL, STELLAR_NETWORK, STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
 export function DashboardShell() {
   const t = useTranslations("Dashboard");
@@ -86,8 +91,13 @@ export function DashboardShell() {
   const [isDeployModalOpen, setIsDeployModalOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isCreatePlanOpen, setIsCreatePlanOpen] = useState(false);
+  const isDemoMode = isDemoModeSession(user?.id);
   const [payrollAutoUpload, setPayrollAutoUpload] = useState(false);
-  const [plans, setPlans] = useState<SubscriptionPlan[]>(INITIAL_PLANS);
+  const [plans, setPlans] = useState<SubscriptionPlan[]>(() =>
+    isDemoMode ? INITIAL_PLANS : []
+  );
+  const [plansLoading, setPlansLoading] = useState(false);
+  const [plansError, setPlansError] = useState<string | null>(null);
   const [subscribers, setSubscribers] = useState(INITIAL_SUBSCRIBERS);
   const [toastNotification, setToastNotification] = useState<{
     type: "success" | "error";
@@ -217,6 +227,35 @@ export function DashboardShell() {
     return () => clearTimeout(timer);
   }, [toastNotification]);
 
+  const loadPlans = useCallback(async (signal?: AbortSignal) => {
+    if (isDemoMode) {
+      setPlans(INITIAL_PLANS);
+      setPlansError(null);
+      setPlansLoading(false);
+      return;
+    }
+    setPlansLoading(true);
+    setPlansError(null);
+    try {
+      const loaded = await fetchPlans(signal);
+      setPlans(loaded);
+    } catch (err) {
+      if (!signal?.aborted) {
+        setPlansError(err instanceof Error ? err.message : "Failed to load plans");
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setPlansLoading(false);
+      }
+    }
+  }, [isDemoMode]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadPlans(controller.signal);
+    return () => controller.abort();
+  }, [loadPlans]);
+
   if (!user) return null;
 
   const handleSaveBusinessName = (e: React.FormEvent) => {
@@ -271,17 +310,25 @@ export function DashboardShell() {
   };
 
   const requestTestnetFaucet = async () => {
-    if (!user.walletAddress || activeNetwork !== "stellar-testnet") return;
+    if (!user.walletAddress || !user.walletProvider || STELLAR_NETWORK !== "TESTNET" || activeNetwork !== "stellar-testnet") return;
     setFaucetBusy(true);
     setFaucetStatus("Funding XLM and USDC...");
     try {
-      const response = await fetch("/api/dev/fund", {
+      const response = await fetch(new URL("/api/dev/fund", ORBIT_API_URL).toString(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ public_key: user.walletAddress }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "Faucet request failed");
+      if (body.trustline?.transaction_xdr) {
+        const signedXdr = await getWalletAdapter(user.walletProvider).signTransaction(
+          body.trustline.transaction_xdr,
+          { address: user.walletAddress, networkPassphrase: STELLAR_NETWORK_PASSPHRASE },
+        );
+        const transaction = TransactionBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE);
+        await new Horizon.Server(HORIZON_URL).submitTransaction(transaction);
+      }
       setFaucetStatus("Testnet funds requested");
       window.dispatchEvent(new CustomEvent("orbit:balance-refresh"));
       setTimeout(() => setFaucetStatus(null), 3000);
@@ -585,7 +632,7 @@ export function DashboardShell() {
                 </div>
               )}
             </div>
-            {activeNetwork === "stellar-testnet" && (
+            {STELLAR_NETWORK === "TESTNET" && activeNetwork === "stellar-testnet" && (
               <button
                 type="button"
                 onClick={requestTestnetFaucet}
@@ -719,7 +766,15 @@ export function DashboardShell() {
             />
           )}
 
-          {activeTab === "plans" && <PlansView />}
+          {activeTab === "plans" && (
+            <PlansView
+              plans={plans}
+              loading={plansLoading}
+              error={plansError}
+              onRetry={() => void loadPlans()}
+              onPlanCreated={handleCreatePlan}
+            />
+          )}
 
           {activeTab === "subscribers" && <SubscribersView />}
           {activeTab === "retention" && <RetentionView />}

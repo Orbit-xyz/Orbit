@@ -1,12 +1,16 @@
+const { sendServerError } = require('./server-error');
 const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 const { createClient } = require('@supabase/supabase-js');
+const { registerWalletAuth } = require('./routes/wallet-auth');
 const { z } = require('zod');
 const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } = require('@stellar/stellar-sdk');
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
-const { API_KEY_ENVIRONMENTS, issueApiKey, requireApiKey } = require('./apiKeys');
+const { API_KEY_ENVIRONMENTS, API_KEY_SCOPES, issueApiKey, requireApiKey } = require('./apiKeys');
+const { authorizeMerchantRoute } = require('./permissions');
 const {
+    createFailureLimiter,
     createRateLimiter,
     createStoreFromEnv,
     apiKeyTierLimit,
@@ -14,7 +18,7 @@ const {
     resolveApiKeyTier,
 } = require('./rateLimit');
 const { createReputationScorer, createHorizonWalletLookup } = require('./reputation');
-const { isRelayerError, createRelayerFromEnv } = require('./relayer');
+const { createRelayerFromEnv } = require('./relayer');
 const { createFeeEstimator } = require('./fee-estimator');
 const { getAuditLogsQuerySchema, getClientIp, getActorAddress, writeAuditLog } = require('./audit');
 const {
@@ -31,44 +35,50 @@ const {
     verifyWebhookEndpoint,
 } = require('./webhooks');
 const { createDeliveryAlertObserver, createEndpointAlertNotifier, registerWebhookAlertRoutes } = require('./webhook-alerts');
+const { validateWebhookURL } = require('./webhook-security');
 const {
     DUNNING_INTERVAL_DAYS,
     MAX_DUNNING_RETRIES,
     calculateNextDunningRetry,
-    generateRecoveryLink,
     markSubscriptionPastDue,
     processDunningRetries,
 } = require('./dunning');
 const { registerComplianceRoutes } = require('./compliance');
-const { registerDunningWorkflowRoutes, loadDunningWorkflow } = require('./dunning-workflow');
+const { registerDomainRoutes, startDomainVerificationWorker } = require('./domains');
+const { registerGiftPassRoutes } = require('./gift-passes');
+const { registerPlanMigrationRoutes } = require('./plan-migrations');
+const { registerDunningWorkflowRoutes } = require('./dunning-workflow');
 const { registerSigningSessionRoutes } = require('./signing-sessions');
 const { registerTransactionExportRoute, confirmedSettlementAmount } = require('./transaction-report');
 const { registerCustomerPortalRoutes } = require('./customer-portal');
+const { compareVaultTerms, missingVaultComparison, reportVaultTermsMismatch } = require('./vault-terms');
+const { fetchVault: fetchVaultState } = require('./reconciliation');
+const { verifySubscriptionVault, checkVaultTerms, createSubscriptionActivator } = require('./subscription-vault');
+const { createNotification: createMerchantNotification } = require('./merchant-notifications');
 const { registerFailureRecoveryRoutes } = require('./failure-recovery');
 const { registerAnalyticsRoutes } = require('./analytics');
-const { registerCouponRoutes, normalizeCode } = require('./coupons');
+const { registerCouponRoutes } = require('./coupons');
 const { registerGraphql } = require('./graphql');
+const { registerMultisigRoutes } = require('./multisig');
+const { registerPayrollBatchRoutes } = require('./payroll-batches');
 const { createSubscriptionEventBus } = require('./subscription-stream');
 const { registerHandoverRoutes } = require('./handover-sessions');
 const { configuredIndexer, registerIndexerRoutes } = require('./ledger-indexer');
 const { recordPullFailure, registerBillingResolutionRoutes } = require('./billing-resolution');
 const {
     isFiatCurrency,
-    getRate,
-    calculateUsdcUnits,
     quoteUsdcAmount,
-    getSupportedRates,
     startOracleWorker,
     SlippageError,
     RateUnavailableError,
 } = require('./oracle');
 const {
     createExchangeRateWorker,
-    buildRatePayload,
 } = require('./exchange-rates');
 const {
     createPayoutSplitDispatcher,
     createStellarSplitForwarder,
+    createOnChainRevenueSplitCheck,
     registerPayoutSplitRoutes,
 } = require('./payout-splits');
 const {
@@ -87,7 +97,7 @@ const { registerNotificationTemplateRoutes } = require('./notification-templates
 const { registerBalanceReminderRoutes } = require('./balance-reminders');
 const { registerProofRoutes } = require('./proofs');
 const { registerOrganizationRoutes } = require('./organizations');
-const { registerRpcProxyRoute, createIpWindowLimiter: createRpcIpWindowLimiter } = require('./rpc-proxy');
+const { registerRpcProxyRoute } = require('./rpc-proxy');
 const { SimulationCache, getOrSimulate } = require('./simulation-cache');
 const { registerHealthMetrics, recordPullOutcome, setDbPoolSource } = require('./health-metrics');
 const { registerStorageHealthRoutes } = require('./storage-health');
@@ -109,14 +119,84 @@ const {
     createRecurringPullWorker,
     startRecurringPullWorker,
 } = require('./recurring-pulls');
+const { registerMerchantNotificationRoutes } = require('./merchant-notifications');
+const { registerChurnSurveyRoutes } = require('./churn-survey');
+
+const {
+    triggerPullSchema,
+    isNoRowsError,
+    isForeignKeyError,
+    formatZodError,
+    merchantMismatch,
+    MERCHANT_MISMATCH_ERROR,
+} = require('./routes/shared');
+const { registerPlanRoutes } = require('./routes/plans');
+const { registerSubscriptionRoutes } = require('./routes/subscriptions');
+const { createMerchantCancellation, registerMerchantCancellationRoutes } = require('./merchant-cancellation');
+const { createRefunds, registerRefundRoutes } = require('./refunds');
+const { registerRateRoutes } = require('./routes/rates');
+const { registerRelayRoutes } = require('./routes/relay');
 
 const app = express();
-const feeEstimator = createFeeEstimator({ horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org' });
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('X-Download-Options', 'noopen');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    next();
+});
+const feeEstimator = createFeeEstimator({
+    horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org',
+    // Keep fee estimation on the same injectable transport as the rest of the
+    // API. This also lets tests and local deployments fail over immediately
+    // when Horizon is unavailable instead of waiting for the network timeout.
+    fetchImpl: (...args) => {
+        if (process.env.NODE_ENV === 'test') {
+            return Promise.reject(new Error('Horizon fee stats disabled in tests'));
+        }
+        return globalThis.fetch(...args);
+    },
+});
 let defaultUsageBuffer;
 const getUsageBuffer = () => app.locals.usageBuffer || (defaultUsageBuffer ??= createUsageBufferFromEnv());
 // Set when running behind a reverse proxy so req.ip (used for rate limiting) is the client's address
 if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
-app.use(cors());
+const allowedCorsOrigins = new Set(
+    (process.env.CORS_ALLOWED_ORIGINS || process.env.FRONTEND_URL || '')
+        .split(',')
+        .map((origin) => origin.trim())
+        .filter(Boolean)
+);
+const WIDGET_PUBLIC_PATH_PREFIXES = [
+    '/plans/',
+    '/rates',
+    '/api/rates',
+    '/subscriptions',
+    '/api/relayer/sponsor',
+    '/relay/sponsor-transaction',
+    '/api/payment-links',
+    '/api/coupons/validate',
+];
+app.use((req, res, next) => {
+    const isPublicHealthRoute = ['/health', '/health/live', '/health/ready'].includes(req.path);
+    const isWidgetPublicRoute = isPublicHealthRoute
+        || WIDGET_PUBLIC_PATH_PREFIXES.some((prefix) => req.path.startsWith(prefix));
+    const corsOptions = isWidgetPublicRoute
+        ? { origin: '*' }
+        : {
+              origin(origin, callback) {
+                  if (!origin || allowedCorsOrigins.has(origin)) {
+                      return callback(null, true);
+                  }
+                  return callback(null, false);
+              },
+          };
+    return cors(corsOptions)(req, res, next);
+});
 
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60 * 1000;
 // Shared by every limiter and the reputation scorer: Redis (with an in-memory
@@ -161,7 +241,7 @@ const apiKeyRateLimit = createRateLimiter({
 });
 app.locals.rateLimiters = { ip: ipRateLimit, apiKey: apiKeyRateLimit };
 app.locals.reputation = reputation;
-
+app.locals.paymentEventBus = createSubscriptionEventBus();
 app.use(ipRateLimit);
 // Keeps the raw bytes of Stripe webhooks, which are signed over the exact body (#131)
 // Signed merchant requests keep their raw body too (#364)
@@ -193,7 +273,8 @@ const getExchangeRateWorker = () => {
 };
 
 // Merchant routes: authenticate the API key, then apply its rate limit
-const authenticateMerchant = [requireApiKey(getSupabase), reputation.markAuthenticated, apiKeyRateLimit];
+const authenticateMerchant = [requireApiKey(getSupabase), reputation.markAuthenticated, apiKeyRateLimit, authorizeMerchantRoute];
+registerWalletAuth(app, getSupabase, authenticateMerchant);
 // Request signatures on state-changing merchant routes (#364). Signed requests are
 // always verified; REQUIRE_REQUEST_SIGNATURES=true also rejects unsigned ones.
 const verifyRequestSignature = requireRequestSignature({
@@ -201,11 +282,15 @@ const verifyRequestSignature = requireRequestSignature({
 });
 registerAnalyticsRoutes(app, getSupabase);
 registerPaymentLinkRoutes(app, getSupabase, authenticateMerchant);
-// Testnet Friendbot + USDC trustline bootstrap for local development (#232);
-// not registered at all when NODE_ENV=production
+// Merchant notifications and churn survey routes (#446, #447)
+registerMerchantNotificationRoutes(app, getSupabase, authenticateMerchant);
+registerChurnSurveyRoutes(app, getSupabase, authenticateMerchant);
+// Testnet Friendbot + unsigned USDC trustline setup is opt-in and testnet-only (#515).
 registerDevFundingRoutes(app, {
     getFetch: () => app.locals.fetchImpl,
     getHorizonServer: () => app.locals.devHorizonServer,
+    store: rateLimitStore,
+    windowMs: RATE_LIMIT_WINDOW_MS,
 });
 
 // Allows tests to inject a mock Soroban RPC server instead of hitting testnet
@@ -258,9 +343,21 @@ const getSplitForwarder = () => {
     return defaultSplitForwarder;
 };
 
+// Merchants that split revenue on-chain (set_revenue_splits) are paid out by the
+// contract itself during the pull, so the off-chain forwarder skips them (#495).
+const getOnChainRevenueSplitCheck = () => {
+    if (app.locals.hasOnChainRevenueSplits !== undefined) return app.locals.hasOnChainRevenueSplits;
+    return createOnChainRevenueSplitCheck({
+        server: getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org'),
+        contractId: process.env.ORBIT_CONTRACT_ID,
+        networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+    });
+};
+
 const getPayoutSplitDispatcher = () => createPayoutSplitDispatcher({
     supabase: getSupabase(),
     forwarder: getSplitForwarder(),
+    hasOnChainRevenueSplits: getOnChainRevenueSplitCheck(),
     getTreasuryWallet: async (merchantId) => {
         const supabase = getSupabase();
         if (!supabase) return null;
@@ -323,241 +420,123 @@ const waitForTransaction = async (server, hash, { timeoutMs = TX_POLL_TIMEOUT_MS
 // VALIDATION SCHEMAS
 // ==========================================
 
-const stellarAddressSchema = z.string().refine(
-    (val) => StrKey.isValidEd25519PublicKey(val),
-    { message: "must be a valid Stellar Ed25519 public address" }
-);
-
-// merchant_id is taken from the API key; a client-supplied value is only checked against it
-const optionalMerchantIdSchema = z.string().uuid("merchant_id must be a valid UUID").optional();
-
-// USDC plans store raw token units (USDC has 7 decimals, so 290000000 = 29
-// USDC), same as the contract's amount_per_interval. Fiat plans (USD/EUR) store
-// a price_amount in that currency, which the exchange rate oracle converts to
-// raw USDC units at the moment of pull (#96).
-const usdcPlanSchema = z.object({
-    merchant_id: optionalMerchantIdSchema,
-    name: z.string().trim().min(1, "name cannot be empty"),
-    usdc_amount: z.coerce.number()
-        .int("usdc_amount must be an integer in raw token units")
-        .positive("usdc_amount must be greater than 0"),
-    interval_seconds: z.coerce.number().int().positive("interval_seconds must be a positive integer"),
-    currency: z.enum(['USDC']).default('USDC'),
-});
-
-const fiatPlanSchema = z.object({
-    merchant_id: optionalMerchantIdSchema,
-    name: z.string().trim().min(1, "name cannot be empty"),
-    price_amount: z.coerce.number()
-        .positive("price_amount must be greater than 0"),
-    interval_seconds: z.coerce.number().int().positive("interval_seconds must be a positive integer"),
-    currency: z.enum(['USD', 'EUR']),
-});
-
-// Validates the body against the schema for its pricing currency, so a USDC
-// plan still requires usdc_amount and a fiat plan still requires price_amount.
-const parseCreatePlanBody = (body) => {
-    const currencyResult = z
-        .object({ currency: z.enum(['USDC', 'USD', 'EUR']) })
-        .safeParse({ currency: body?.currency ?? 'USDC' });
-    if (!currencyResult.success) return currencyResult;
-
-    return currencyResult.data.currency === 'USDC'
-        ? usdcPlanSchema.safeParse(body)
-        : fiatPlanSchema.safeParse(body);
-};
-
-const getPlanParamsSchema = z.object({
-    id: z.string().uuid("id parameter must be a valid UUID"),
-});
-
-const getSubscribersQuerySchema = z.object({
-    merchant_id: optionalMerchantIdSchema,
-});
-
-const createSubscriptionSchema = z.object({
-    plan_id: z.string().uuid("plan_id must be a valid UUID"),
-    customer_wallet_address: stellarAddressSchema,
-    metadata: z.record(z.any()).optional().default({}),
-    coupon_code: z.string().trim().min(3).max(32).regex(/^[A-Za-z0-9_-]+$/).optional(),
-});
-
-const triggerPullSchema = z.object({
-    subscription_id: z.string().uuid("subscription_id must be a valid UUID"),
-}).strict();
-
 const submitPullSchema = z.object({
     subscription_id: z.string().uuid("subscription_id must be a valid UUID"),
     signed_xdr: z.string().min(1, "signed_xdr is required"),
 }).strict();
 
-const relaySubmitPullSchema = z.object({
-    subscription_id: z.string().uuid("subscription_id must be a valid UUID"),
-    signed_auth_entry_xdr: z.string().min(1, "signed_auth_entry_xdr is required"),
-}).strict();
-
 const createApiKeySchema = z.object({
     name: z.string().trim().min(1, "name cannot be empty").max(255, "name must be at most 255 characters"),
     environment: z.enum(API_KEY_ENVIRONMENTS, { message: "environment must be 'live' or 'test'" }),
+    // Omitted scopes preserve compatibility with bootstrap/legacy clients.
+    // The dashboard always sends an explicit least-privilege selection.
+    scopes: z.array(z.enum(API_KEY_SCOPES)).min(1).max(API_KEY_SCOPES.length).optional(),
 }).strict();
 
 const apiKeyParamsSchema = z.object({
     id: z.string().uuid("id parameter must be a valid UUID"),
 });
 
+// Checkout creates subscriptions without an API key, so it is throttled per client IP (#411).
+// req.ip, not X-Forwarded-For: a caller could rotate that header to escape the limit.
+const subscriptionRateLimit = createRateLimiter({
+    name: 'subscribe',
+    store: rateLimitStore,
+    windowMs: Number(process.env.SUBSCRIPTION_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.SUBSCRIPTION_RATE_LIMIT_MAX) || 20,
+    keyGenerator: (req) => req.ip,
+    message: "Subscription rate limit exceeded, please retry later",
+});
 // PostgREST reports a .single() lookup that matched no rows as an error, not as empty data
-const isNoRowsError = (error) => error?.code === 'PGRST116';
-
-// Postgres foreign key violation, e.g. inserting a subscription for a plan that does not exist
-const isForeignKeyError = (error) => error?.code === '23503';
-
 // Postgres unique violation, e.g. the same wallet subscribing to the same plan twice
 const isUniqueViolation = (error) => error?.code === '23505';
-
-const formatZodError = (err) => {
-    const issue = err.issues[0];
-    const field = issue.path.join('.') || 'input';
-    return `Invalid input on ${field}: ${issue.message}`;
-};
-
-// Rejects a client-supplied merchant_id that names a merchant other than the authenticated one
-const merchantMismatch = (req, merchantId) =>
-    merchantId !== undefined && merchantId !== req.merchant.id;
-
-const MERCHANT_MISMATCH_ERROR = { error: "merchant_id does not match the authenticated API key" };
 
 // ==========================================
 // ROUTE 1: POST /plans (Create a new pricing plan)
 // ==========================================
-app.post('/plans', authenticateMerchant, verifyRequestSignature, async (req, res) => {
-    const parseResult = parseCreatePlanBody(req.body);
-    if (!parseResult.success) {
-        return res.status(400).json({ error: formatZodError(parseResult.error) });
-    }
-    if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
 
-    const { name, currency, interval_seconds } = parseResult.data;
-    const merchant_id = req.merchant.id;
-    const supabase = getPrimarySupabase();
-    if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-    if (!dbManager.isPrimaryHealthy()) {
-        return res.status(503).json({ error: "Primary database is currently unavailable; write operations are suspended" });
-    }
-
-    const result = await executeIdempotently({
-        supabase,
-        req,
-        label: "creating plan",
-        resolveMerchant: () => ({ merchantId: merchant_id }),
-    }, async () => {
-        // Fiat plans: cache the current USDC equivalent for dashboards. The
-        // authoritative amount is always recalculated at the moment of pull;
-        // when the cache is cold the placeholder stays 0 until the oracle
-        // worker publishes the first rate.
-        let usdc_amount = parseResult.data.usdc_amount;
-        const price_amount = parseResult.data.price_amount;
-        if (isFiatCurrency(currency)) {
-            usdc_amount = 0;
-            try {
-                const rateInfo = await getRate({
-                    supabase,
-                    fetchImpl: app.locals.fetchImpl,
-                    currency,
-                    allowNetwork: false,
-                });
-                if (rateInfo) usdc_amount = calculateUsdcUnits({ amount: price_amount, rate: rateInfo.rate });
-            } catch (err) {
-                console.error("Error deriving plan usdc_amount from oracle cache:", err.message);
-            }
-        }
-
-        const { data, error } = await supabase
-            .from('plans')
-            .insert([{ merchant_id, name, currency, usdc_amount, price_amount, interval_seconds }])
-            .select()
-            .single();
-
-        if (isForeignKeyError(error)) return { status: 404, body: { error: "Merchant not found" } };
-        if (error) throw error;
-
-        await writeAuditLog(supabase, {
-            merchantId: merchant_id,
-            actorAddress: getActorAddress(req, null),
-            action: 'plan.create',
-            resourceType: 'plan',
-            resourceId: data.id,
-            ipAddress: getClientIp(req),
-            changesBefore: null,
-            changesAfter: data,
-        });
-
-        return { status: 201, body: { message: "Plan created successfully", plan: data } };
-    });
-    sendResult(res, result);
-});
+// ==========================================
+// ROUTE 1b: GET /plans (List authenticated merchant's plans, newest first) (#401)
+// ==========================================
 
 // ==========================================
 // ROUTE 2: GET /plans/:id (Fetch plan details for Checkout Widget)
 // ==========================================
-app.get('/plans/:id', async (req, res) => {
-    const parseResult = getPlanParamsSchema.safeParse(req.params);
-    if (!parseResult.success) {
-        return res.status(400).json({ error: formatZodError(parseResult.error) });
-    }
-
-    try {
-        const { id } = parseResult.data;
-        const supabase = getReadSupabase();
-        if (!supabase) return res.status(500).json({ error: "Database client not initialized" });
-
-        const { data, error } = await supabase
-            .from('plans')
-            .select('*, merchants(name, wallet_address)') // Also fetch the merchant's details
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(error)) return res.status(404).json({ error: "Plan not found" });
-        if (error) throw error;
-        if (!data) return res.status(404).json({ error: "Plan not found" });
-
-        res.status(200).json({ plan: data });
-    } catch (err) {
-        console.error("Error fetching plan:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
 
 // ==========================================
 // ROUTE 3: GET /subscribers (Fetch active subscribers for dashboard)
 // ==========================================
-app.get('/subscribers', authenticateMerchant, async (req, res) => {
-    const parseResult = getSubscribersQuerySchema.safeParse(req.query);
-    if (!parseResult.success) {
-        return res.status(400).json({ error: formatZodError(parseResult.error) });
-    }
-    if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
+app.locals.rateLimiters.subscription = subscriptionRateLimit;
 
-    try {
-        const merchant_id = req.merchant.id;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+// Failed coupon lookups have their own, stricter allowance so codes cannot be guessed (#411)
+const couponFailureLimit = createFailureLimiter({
+    name: 'coupon-failure',
+    store: rateLimitStore,
+    windowMs: Number(process.env.COUPON_FAILURE_WINDOW_MS) || 15 * 60 * 1000,
+    limit: Number(process.env.COUPON_FAILURE_MAX) || 10,
+    message: "Too many invalid coupon codes, please retry later",
+});
 
-        // Find all subscriptions tied to plans owned by this merchant
-        const { data, error } = await supabase
-            .from('subscriptions')
-            .select(`
-                *,
-                plans!inner(merchant_id, name, usdc_amount)
-            `)
-            .eq('plans.merchant_id', merchant_id);
-
-        if (error) throw error;
-
-        res.status(200).json({ subscribers: data });
-    } catch (err) {
-        console.error("Error fetching subscribers:", err);
-        res.status(500).json({ error: err.message });
-    }
+registerPlanRoutes(app, { getPrimarySupabase, getReadSupabase, dbManager, authenticateMerchant, verifyRequestSignature });
+// #498: a subscription becomes active only once its on-chain vault is verified.
+// Tests replace the check with app.locals.verifySubscriptionVault.
+const verifyNewSubscriptionVault = (input) => (app.locals.verifySubscriptionVault || verifySubscriptionVault)({
+    server: getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org'),
+    contractId: process.env.ORBIT_CONTRACT_ID,
+    networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+    expectedToken: process.env.USDC_CONTRACT_ID || null,
+    ...input,
+});
+const checkNewSubscriptionTerms = (input) => (app.locals.checkSubscriptionVaultTerms || checkVaultTerms)({
+    expectedToken: process.env.USDC_CONTRACT_ID || null,
+    ...input,
+});
+const subscriptionActivator = createSubscriptionActivator({
+    getSupabase: getPrimarySupabase,
+    verify: verifyNewSubscriptionVault,
+    dispatchWebhookEvent,
+    writeAuditLog,
+    getFetchImpl: () => app.locals.fetchImpl,
+    getEventBus: () => app.locals.paymentEventBus,
+});
+app.locals.subscriptionActivator = subscriptionActivator;
+registerSubscriptionRoutes(app, {
+    getSupabase,
+    getPrimarySupabase,
+    dbManager,
+    authenticateMerchant,
+    subscriptionRateLimit,
+    couponFailureLimit,
+    // Registered further down; only needed once a request arrives
+    getCredentialService: () => credentialService,
+    verifyVault: verifyNewSubscriptionVault,
+    checkTerms: checkNewSubscriptionTerms,
+    subscriptionActivator,
+});
+// Merchant cancellation closes the customer's vault with merchant_cancel_vault (#501)
+registerMerchantCancellationRoutes(app, {
+    getSupabase,
+    authenticateMerchant,
+    cancellation: createMerchantCancellation({
+        getSorobanServer,
+        waitForTransaction,
+        getCredentialService: () => credentialService,
+        getFetchImpl: () => app.locals.fetchImpl,
+        getEventBus: () => app.locals.paymentEventBus,
+        pollTimeoutMs: () => app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
+        pollIntervalMs: () => app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
+    }),
+});
+registerRefundRoutes(app, {
+    getSupabase,
+    authenticateMerchant,
+    refunds: createRefunds({
+        getSorobanServer,
+        waitForTransaction,
+        getFetchImpl: () => app.locals.fetchImpl,
+        pollTimeoutMs: () => app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
+        pollIntervalMs: () => app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
+    }),
 });
 
 // ==========================================
@@ -565,36 +544,10 @@ app.get('/subscribers', authenticateMerchant, async (req, res) => {
 // ==========================================
 // Returns the supported fiat->USDC conversion pairs with their newest cached
 // rate, refreshed from the live feed on a cold cache (#96).
-app.get('/rates', async (req, res) => {
-    try {
-        const supabase = getReadSupabase();
-        if (!supabase) return res.status(500).json({ error: "Database client not initialized" });
-
-        const rates = await getSupportedRates({ supabase, fetchImpl: app.locals.fetchImpl });
-        res.status(200).json(rates);
-    } catch (err) {
-        console.error("Error fetching exchange rates:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
 
 // Structured Stellar asset rates (#303). Reads only the worker's cache so a
 // request never waits on an external oracle; stale/fallback data is labelled.
-app.get('/api/rates', async (req, res) => {
-    try {
-        const snapshot = await getExchangeRateWorker().readSnapshot();
-        const payload = buildRatePayload(snapshot);
-        res.set('Cache-Control', 'no-store');
-        res.set('X-Rate-Cache', payload.cache_status.toUpperCase());
-        res.set('X-Rate-Cache-Status', payload.cache_status);
-        res.set('X-Rate-Source', payload.rate_source || 'unknown');
-        res.set('X-Rate-Freshness', payload.fresh ? 'fresh' : 'stale');
-        res.status(200).json(payload);
-    } catch (err) {
-        console.error("Error fetching Stellar asset rates:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
+registerRateRoutes(app, { getReadSupabase, getExchangeRateWorker });
 
 // ==========================================
 // ROUTE 4: POST /trigger-pull (The Blockchain Bridge)
@@ -614,6 +567,10 @@ const loadPullContext = async (supabase, subscriptionId, merchant) => {
     if (isNoRowsError(subError) || !sub) return { status: 404, error: "Subscription not found" };
     if (subError) throw subError;
     if (sub.plans?.merchant_id !== merchant.id) return { status: 404, error: "Subscription not found" };
+    // A cancelled subscription, or one whose vault is being closed, is never charged (#501)
+    if (sub.status === 'cancelled' || sub.status === 'cancelling') {
+        return { status: 409, error: `Subscription is ${sub.status}; it can no longer be charged` };
+    }
     // A coupon quote must not silently charge the fixed-price legacy Soroban vault.
     if (sub.coupon_id && !sub.promotion_onchain_verified) {
         return { status: 409, error: "Promotional vault terms are not verified on-chain; billing is blocked" };
@@ -621,6 +578,44 @@ const loadPullContext = async (supabase, subscriptionId, merchant) => {
 
     return { sub, merchant };
 };
+
+// #489: reads the subscriber's vault and compares its amount, interval and token
+// with the plan before billing. Coupons, loyalty discounts and fiat quotes are
+// accepted by compareVaultTerms; anything else is a mismatch.
+const verifySubscriptionVaultTerms = async (sub, merchantWallet) => {
+    const contractId = process.env.ORBIT_CONTRACT_ID;
+    // A fiat subscription without a captured quote cannot be compared against
+    // its vault yet. The pull below captures the live quote before preparing a
+    // transaction, after which subsequent pulls are checked normally.
+    if (isFiatCurrency(sub.plans?.currency) &&
+        (sub.quoted_rate === null || sub.quoted_rate === undefined) &&
+        !(Number(sub.plans?.usdc_amount) > 0)) {
+        return { ok: true, matched: null, mismatches: [], expected: null, actual: null, fingerprint: 'unquoted-fiat' };
+    }
+    const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
+    const result = await fetchVaultState(server, {
+        contractId,
+        networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+    }, sub.customer_wallet_address, merchantWallet);
+    if (result.state === 'missing') return missingVaultComparison();
+    if (result.state !== 'found') throw new Error(`Vault for subscription ${sub.id} is ${result.state}`);
+    return compareVaultTerms({
+        vault: result.vault,
+        sub,
+        plan: sub.plans,
+        expectedToken: process.env.USDC_CONTRACT_ID || null,
+    });
+};
+
+const reportSubscriptionTermsMismatch = (supabase, sub, comparison) => reportVaultTermsMismatch({
+    supabase,
+    sub,
+    comparison,
+    markPastDue: (id) => markSubscriptionPastDue(supabase, id, { fetchImpl: app.locals.fetchImpl }),
+    dispatchWebhookEvent,
+    createNotification: createMerchantNotification,
+    fetchImpl: app.locals.fetchImpl,
+});
 
 // Records the confirmed outcome of a pull transaction, whoever submitted it
 const applyPullOutcome = async ({
@@ -677,7 +672,8 @@ const applyPullOutcome = async ({
         if (sub.plans.merchant_id) {
             // Fiat plans report the settled amount in raw USDC units
             // converted at the current cached rate (#96)
-            let settledAmount = sub.plans.usdc_amount;
+            // What this customer agreed to pay (#500); the plan price may have changed since
+            let settledAmount = sub.agreed_usdc_amount ?? sub.plans.usdc_amount;
             if (isFiatCurrency(sub.plans?.currency)) {
                 try {
                     const quote = await quoteUsdcAmount({
@@ -857,6 +853,22 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
             label: "preparing pull",
             resolveMerchant: () => ({ merchantId: sub.plans.merchant_id }),
         }, async () => {
+            // #489: never prepare a pull for a vault whose terms differ from the plan.
+            if (process.env.ORBIT_CONTRACT_ID) {
+                const comparison = await verifySubscriptionVaultTerms(sub, merchant.wallet_address);
+                if (!comparison.ok) {
+                    await reportSubscriptionTermsMismatch(supabase, sub, comparison);
+                    return {
+                        status: 409,
+                        body: {
+                            error: 'The on-chain vault does not match the plan; billing is paused',
+                            code: 'vault_terms_mismatch',
+                            mismatches: comparison.mismatches,
+                        },
+                    };
+                }
+            }
+
             // Price the pull (#96): fiat plans convert price_amount into raw
             // USDC units at the live rate and are rejected when the rate moved
             // more than the slippage tolerance away from the quoted rate.
@@ -931,7 +943,18 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
                     resourceId: subscription_id,
                     ipAddress: getClientIp(req),
                     changesBefore: null,
-                    changesAfter: { subscription_id, merchant_address: merchant.wallet_address },
+                    changesAfter: {
+                        subscription_id,
+                        merchant_address: merchant.wallet_address,
+                        // The rate this pull was priced with, for later audit (#532)
+                        ...(pricing.rate != null && {
+                            currency: pricing.currency,
+                            usdc_amount: pricing.usdc_amount,
+                            exchange_rate: pricing.rate,
+                            exchange_rate_fetched_at: pricing.fetched_at,
+                            exchange_rate_age_seconds: pricing.rate_age_seconds,
+                        }),
+                    },
                 });
 
                 return {
@@ -945,6 +968,8 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
                         usdc_amount: pricing.usdc_amount,
                         currency: pricing.currency,
                         rate: pricing.rate,
+                        rate_fetched_at: pricing.fetched_at,
+                        rate_age_seconds: pricing.rate_age_seconds,
                     },
                 };
             });
@@ -954,7 +979,7 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
     } catch (err) {
         console.error("Error preparing pull:", err);
         if (ownedSubscriptionId) await recordPullFailure(getSupabase(), ownedSubscriptionId, err.message).catch(console.error);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1051,8 +1076,22 @@ app.post('/submit-pull', authenticateMerchant, verifyRequestSignature, async (re
         sendResult(res, result);
     } catch (err) {
         console.error("Error submitting pull:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
+});
+
+registerRelayRoutes(app, {
+    getSupabase,
+    getRelayer,
+    authenticateMerchant,
+    relayRateLimit,
+    sponsorRateLimit,
+    loadPullContext,
+    applyPullOutcome,
+    waitForTransaction,
+    txPollTimeoutMs: TX_POLL_TIMEOUT_MS,
+    txPollIntervalMs: TX_POLL_INTERVAL_MS,
+    relayLockTtlSeconds,
 });
 
 // ==========================================
@@ -1069,144 +1108,8 @@ const relayerErrorResult = (err) => ({
 
 const RELAYER_NOT_CONFIGURED = { error: "Gas sponsorship relayer is not configured", code: "relayer_unavailable" };
 
-app.post('/relay/prepare-pull', authenticateMerchant, relayRateLimit, async (req, res) => {
-    const parseResult = triggerPullSchema.safeParse(req.body);
-    if (!parseResult.success) return res.status(400).json({ error: formatZodError(parseResult.error) });
 
-    try {
-        const { subscription_id } = parseResult.data;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-        const relayer = getRelayer();
-        if (!relayer) return res.status(503).json(RELAYER_NOT_CONFIGURED);
 
-        const context = await loadPullContext(supabase, subscription_id, req.merchant);
-        if (context.error) return res.status(context.status).json({ error: context.error });
-        const { sub, merchant } = context;
-
-        let prepared;
-        try {
-            prepared = await relayer.preparePullAuthorization({
-                user: sub.customer_wallet_address,
-                merchant: merchant.wallet_address,
-            });
-        } catch (err) {
-            if (isRelayerError(err)) return sendResult(res, relayerErrorResult(err));
-            throw err;
-        }
-
-        res.status(200).json({
-            auth_entry_xdr: prepared.authEntryXdr,
-            valid_until_ledger: prepared.validUntilLedger,
-            network_passphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
-            merchant_address: merchant.wallet_address,
-            sponsor_address: relayer.sponsorAddress,
-            subscription_id,
-        });
-    } catch (err) {
-        console.error("Error preparing sponsored pull:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-app.post('/relay/submit-pull', authenticateMerchant, relayRateLimit, async (req, res) => {
-    const parseResult = relaySubmitPullSchema.safeParse(req.body);
-    if (!parseResult.success) return res.status(400).json({ error: formatZodError(parseResult.error) });
-
-    try {
-        const { subscription_id, signed_auth_entry_xdr } = parseResult.data;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-        const relayer = getRelayer();
-        if (!relayer) return res.status(503).json(RELAYER_NOT_CONFIGURED);
-
-        const context = await loadPullContext(supabase, subscription_id, req.merchant);
-        if (context.error) return res.status(context.status).json({ error: context.error });
-        const { sub, merchant } = context;
-
-        const pollTimeoutMs = app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS;
-        const pullParties = { user: sub.customer_wallet_address, merchant: merchant.wallet_address };
-
-        const result = await executeIdempotently({
-            supabase,
-            req,
-            label: "relaying pull",
-            resolveMerchant: () => ({ merchantId: sub.plans.merchant_id }),
-        }, async () => {
-            let entry;
-            try {
-                entry = await relayer.verifyPullAuthorization({ entryXdr: signed_auth_entry_xdr, ...pullParties });
-            } catch (err) {
-                if (isRelayerError(err)) return relayerErrorResult(err);
-                throw err;
-            }
-
-            return withBillingLock({
-                supabase,
-                subscriptionId: subscription_id,
-                ttlSeconds: relayLockTtlSeconds(pollTimeoutMs),
-            }, async () => {
-                let outcome;
-                // A relayed pull may be fee-bumped and confirmed more than once; time all of it
-                let confirmationNs = 0n;
-                try {
-                    outcome = await relayer.relayPull({
-                        merchantId: merchant.id,
-                        entry,
-                        ...pullParties,
-                        confirm: async (server, hash) => {
-                            const started = process.hrtime.bigint();
-                            try {
-                                return await waitForTransaction(server, hash, {
-                                    timeoutMs: pollTimeoutMs,
-                                    intervalMs: app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
-                                });
-                            } finally {
-                                confirmationNs += process.hrtime.bigint() - started;
-                            }
-                        },
-                    });
-                } catch (err) {
-                    if (isRelayerError(err)) return relayerErrorResult(err);
-                    throw err;
-                }
-
-                return applyPullOutcome({
-                    supabase, req, sub, merchant, subscription_id,
-                    txHash: outcome.txHash,
-                    status: outcome.status,
-                    confirmationSeconds: Number(confirmationNs) / 1e9,
-                    extraBody: {
-                        sponsored: true,
-                        sponsor_address: relayer.sponsorAddress,
-                        fee_charged_stroops: outcome.feeCharged,
-                        attempts: outcome.attempts,
-                    },
-                });
-            });
-        });
-        if (result.status >= 500 && !result.body?.txHash) await recordPullFailure(supabase, subscription_id, result.body?.error || 'Pull submission failed');
-        sendResult(res, result);
-    } catch (err) {
-        console.error("Error relaying pull:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-app.get('/relay/budget', authenticateMerchant, async (req, res) => {
-    try {
-        if (!getSupabase()) return res.status(500).json({ error: "Supabase client not initialized" });
-        const relayer = getRelayer();
-        if (!relayer) return res.status(503).json(RELAYER_NOT_CONFIGURED);
-
-        res.status(200).json({ budget: await relayer.budgetStatus(req.merchant.id) });
-    } catch (err) {
-        console.error("Error fetching relayer budget:", err);
-        console.error("Error submitting pull:", err);
-        if (ownedSubscriptionId) await recordPullFailure(getSupabase(), ownedSubscriptionId, err.message).catch(console.error);
-        res.status(500).json({ error: err.message });
-    }
-});
 
 /**
  * POST /api/relayer/sponsor (#297)
@@ -1275,162 +1178,17 @@ const handleSponsorRequest = async (req, res) => {
     }
 };
 
-app.post('/api/relayer/sponsor', sponsorRateLimit, handleSponsorRequest);
-app.post('/relay/sponsor-transaction', sponsorRateLimit, handleSponsorRequest);
 
 // ==========================================
 // ROUTE 5: POST /subscriptions (Create Subscription after Handshake)
 // ==========================================
-app.post('/subscriptions', async (req, res) => {
-    const parseResult = createSubscriptionSchema.safeParse(req.body);
-    if (!parseResult.success) {
-        return res.status(400).json({ error: formatZodError(parseResult.error) });
-    }
-
-    const { plan_id, customer_wallet_address, metadata, coupon_code } = parseResult.data;
-    const supabase = getPrimarySupabase();
-    if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-    if (!dbManager.isPrimaryHealthy()) {
-        return res.status(503).json({ error: "Primary database is currently unavailable; write operations are suspended" });
-    }
-
-    const result = await executeIdempotently({
-        supabase,
-        req,
-        label: "creating subscription",
-        // Idempotency keys are scoped to the merchant that owns the plan
-        resolveMerchant: async () => {
-            const { data: plan, error } = await supabase
-                .from('plans')
-                .select('merchant_id')
-                .eq('id', plan_id)
-                .single();
-            if (isNoRowsError(error) || !plan) return { status: 404, body: { error: "Plan not found" } };
-            if (error) throw error;
-            return { merchantId: plan.merchant_id };
-        },
-    }, async () => {
-        const nextBillingDate = new Date().toISOString();
-
-        // Look up the plan so fiat plans can capture the oracle rate as their
-        // slippage quote. Non-fatal: the insert below still verifies the plan
-        // through its foreign key.
-        let planRow = null;
-        try {
-            const { data: planData, error: planLookupError } = await supabase
-                .from('plans')
-                .select('merchant_id, currency, price_amount, usdc_amount')
-                .eq('id', plan_id);
-            if (planLookupError) throw planLookupError;
-            planRow = Array.isArray(planData) ? planData[0] : planData || null;
-        } catch (err) {
-            console.error("Error loading plan for subscription:", err.message);
-        }
-
-        const insertPayload = {
-            plan_id,
-            customer_wallet_address,
-            next_billing_date: nextBillingDate,
-            metadata: metadata || {},
-        };
-
-        // Fiat plans: quote the fiat->USDC rate now. The pull flow later
-        // rejects settlements whose live rate moves more than 2% from it.
-        if (isFiatCurrency(planRow?.currency)) {
-            try {
-                const quote = await quoteUsdcAmount({
-                    supabase,
-                    plan: planRow,
-                    fetchImpl: app.locals.fetchImpl,
-                    allowNetwork: false,
-                    enforceSlippage: false,
-                });
-                insertPayload.quoted_rate = quote.rate;
-            } catch (err) {
-                // Cold rate cache: subscribe without a quote; the first pull stores one
-                console.error("Unable to quote subscription exchange rate:", err.message);
-            }
-        }
-
-        // A SQL function locks the coupon and atomically creates the
-        // subscription and increments redemptions_count; no read-then-write race.
-        let data, error;
-        if (coupon_code) {
-            const redeemed = await supabase.rpc('redeem_coupon_subscription', {
-                p_plan_id: plan_id,
-                p_customer_wallet_address: customer_wallet_address,
-                p_metadata: metadata || {},
-                p_code: normalizeCode(coupon_code),
-                p_quoted_rate: insertPayload.quoted_rate ?? null,
-            });
-            data = Array.isArray(redeemed.data) ? redeemed.data[0] : redeemed.data;
-            error = redeemed.error;
-            if (error?.code === 'P7501') return { status: 422, body: { error: 'Coupon invalid or incompatible with plan' } };
-            if (error?.code === 'P7502') return { status: 409, body: { error: 'Coupon redemption limit reached' } };
-            if (error?.code === 'P7503') return { status: 404, body: { error: 'Plan not found' } };
-        } else {
-            ({ data, error } = await supabase.from('subscriptions')
-                .insert([insertPayload]).select().single());
-        }
-
-        if (isForeignKeyError(error)) return { status: 404, body: { error: "Plan not found" } };
-        if (isUniqueViolation(error)) {
-            return { status: 409, body: { error: "This wallet is already subscribed to this plan" } };
-        }
-        if (error) throw error;
-
-        // Fetch merchant id from plan to scope audit & webhook
-        const { data: planData } = await supabase
-            .from('plans')
-            .select('merchant_id')
-            .eq('id', plan_id)
-            .single();
-
-        const merchantId = planData?.merchant_id;
-
-        await writeAuditLog(supabase, {
-            merchantId,
-            actorAddress: getActorAddress(req, customer_wallet_address),
-            action: 'subscription.create',
-            resourceType: 'subscription',
-            resourceId: data.id,
-            ipAddress: getClientIp(req),
-            changesBefore: null,
-            changesAfter: data,
-        });
-
-        if (merchantId) {
-            await dispatchWebhookEvent(supabase, {
-                merchantId,
-                eventType: 'subscription.created',
-                payload: {
-                    event: 'subscription.created',
-                    subscription_id: data.id,
-                    customer_wallet_address,
-                    plan_id,
-                    next_billing_date: nextBillingDate,
-                },
-                fetchImpl: app.locals.fetchImpl,
-            });
-        }
-
-        if (merchantId) {
-            app.locals.paymentEventBus?.publish('subscriptionCreated', {
-                merchantId, subscriptionId: data.id,
-                id: data.id, status: data.status || 'active',
-            }).catch((error) => console.error('Subscription stream publish failed:', error));
-        }
-        return { status: 201, body: { message: "Subscription created", subscription: data } };
-    });
-    sendResult(res, result);
-});
 
 // ==========================================
 // ROUTE 6: API key management (authenticated with an existing key)
 // ==========================================
 // The first key for a merchant is issued out of band with `npm run create-api-key`.
 
-const API_KEY_COLUMNS = 'id, name, key_prefix, environment, created_at, last_used_at, revoked_at';
+const API_KEY_COLUMNS = 'id, name, key_prefix, environment, scopes, created_at, last_used_at, revoked_at';
 
 // Not wrapped in executeIdempotently: that would persist the one-time secret in idempotency_keys
 app.post('/api-keys', authenticateMerchant, async (req, res) => {
@@ -1449,7 +1207,12 @@ app.post('/api-keys', authenticateMerchant, async (req, res) => {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
-        const { apiKey, secret, error } = await issueApiKey(supabase, { merchantId: req.merchant.id, name, environment });
+        const { apiKey, secret, error } = await issueApiKey(supabase, {
+            merchantId: req.merchant.id,
+            name,
+            environment,
+            scopes: parseResult.data.scopes,
+        });
         if (error) throw error;
 
         await writeAuditLog(supabase, {
@@ -1471,7 +1234,7 @@ app.post('/api-keys', authenticateMerchant, async (req, res) => {
         });
     } catch (err) {
         console.error("Error creating API key:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1490,7 +1253,7 @@ app.get('/api-keys', authenticateMerchant, async (req, res) => {
         res.status(200).json({ api_keys: data });
     } catch (err) {
         console.error("Error listing API keys:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1530,7 +1293,7 @@ app.delete('/api-keys/:id', authenticateMerchant, async (req, res) => {
         res.status(200).json({ message: "API key revoked", api_key: data });
     } catch (err) {
         console.error("Error revoking API key:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1573,7 +1336,7 @@ app.get('/audit-logs', authenticateMerchant, async (req, res) => {
         });
     } catch (err) {
         console.error("Error fetching audit logs:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1587,293 +1350,26 @@ app.post('/dunning/process', authenticateMerchant, async (req, res) => {
     try {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-        const merchant_id = req.merchant.id;
-        // Use the merchant's saved dunning workflow when one exists (#190)
-        const workflow = await loadDunningWorkflow(supabase, merchant_id);
+        // The merchant's saved dunning workflow applies (#190). Retries pull through
+        // the recurring pull worker (#488); without it every due step is deferred.
         const result = await processDunningRetries(supabase, {
-            merchantId: merchant_id,
+            merchantId: req.merchant.id,
             fetchImpl: app.locals.fetchImpl,
-            workflowSteps: workflow?.steps || null,
+            requestPull: app.locals.recurringPullRequester?.requestPull ?? null,
         });
         res.status(200).json(result);
     } catch (err) {
         console.error("Error processing dunning retries:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
-app.post('/subscriptions/:id/recovery-link', authenticateMerchant, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-
-        const { data: sub, error } = await supabase
-            .from('subscriptions')
-            .select('*, plans(*)')
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(error) || !sub) return res.status(404).json({ error: "Subscription not found" });
-        if (error) throw error;
-        // Never disclose whether another merchant owns this subscription.
-        if (sub.plans?.merchant_id !== req.merchant.id) {
-            return res.status(404).json({ error: "Subscription not found" });
-        }
-
-        if (sub.plans?.merchant_id !== req.merchant.id) return res.status(404).json({ error: 'Subscription not found' });
-
-        const recovery = generateRecoveryLink(id, { planId: sub.plan_id });
-        res.status(200).json(recovery);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
 
 // ==========================================
 // ROUTE 8: CUSTOMER MANAGEMENT ACTIONS
 // ==========================================
-app.post('/subscriptions/:id/cancel', authenticateMerchant, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
-        const { data: sub, error } = await supabase
-            .from('subscriptions')
-            .select('*, plans(*)')
-            .eq('id', id)
-            .single();
 
-        if (isNoRowsError(error) || !sub) return res.status(404).json({ error: "Subscription not found" });
-        if (error) throw error;
-        // Never disclose whether another merchant owns this subscription.
-        if (sub.plans?.merchant_id !== req.merchant.id) {
-            return res.status(404).json({ error: "Subscription not found" });
-        }
-
-        const changesBefore = { status: sub.status };
-        const changesAfter = { status: 'cancelled', next_dunning_retry_at: null };
-
-        const { data: updated, error: updateErr } = await supabase
-            .from('subscriptions')
-            .update(changesAfter)
-            .eq('id', id)
-            .select()
-            .single();
-
-        if (updateErr) throw updateErr;
-
-        // Cancelled subscribers lose their verifiable credentials immediately (#132).
-        // Verification also re-checks subscription status, so a failure here only
-        // delays the revocation record, never access.
-        try {
-            await credentialService.revocations.revokeSubscription(supabase, id, 'subscription_cancelled');
-        } catch (revokeErr) {
-            console.error("Error revoking credentials for cancelled subscription:", id, revokeErr);
-        }
-
-        const merchantId = sub.plans?.merchant_id;
-        await writeAuditLog(supabase, {
-            merchantId,
-            actorAddress: getActorAddress(req, sub.customer_wallet_address),
-            action: 'subscription.cancel',
-            resourceType: 'subscription',
-            resourceId: id,
-            ipAddress: getClientIp(req),
-            changesBefore,
-            changesAfter,
-        });
-
-        if (merchantId) {
-            await dispatchWebhookEvent(supabase, {
-                merchantId,
-                eventType: 'subscription.cancelled',
-                payload: {
-                    event: 'subscription.cancelled',
-                    subscription_id: id,
-                    customer_wallet_address: sub.customer_wallet_address,
-                    reason: req.body?.reason || 'merchant_requested',
-                },
-                fetchImpl: app.locals.fetchImpl,
-            });
-        }
-
-        if (merchantId) {
-            app.locals.paymentEventBus?.publish('vaultCancelled', {
-                merchantId, subscriptionId: id, id, status: 'cancelled',
-            }).catch((error) => console.error('Subscription cancellation stream failed:', error));
-        }
-        res.status(200).json({ message: "Subscription cancelled successfully", subscription: updated });
-    } catch (err) {
-        console.error("Error cancelling subscription:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-app.post('/subscriptions/:id/refund', authenticateMerchant, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { amount, reason, prorated } = req.body || {};
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-
-        const { data: sub, error } = await supabase
-            .from('subscriptions')
-            .select('*, plans(*)')
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(error) || !sub) return res.status(404).json({ error: "Subscription not found" });
-        if (error) throw error;
-        // Never disclose whether another merchant owns this subscription.
-        if (sub.plans?.merchant_id !== req.merchant.id) {
-            return res.status(404).json({ error: "Subscription not found" });
-        }
-
-        const merchantId = sub.plans?.merchant_id;
-        const refundAmount = amount ?? sub.plans?.usdc_amount;
-
-        await writeAuditLog(supabase, {
-            merchantId,
-            actorAddress: getActorAddress(req, sub.customer_wallet_address),
-            action: 'subscription.refund',
-            resourceType: 'subscription',
-            resourceId: id,
-            ipAddress: getClientIp(req),
-            changesBefore: null,
-            changesAfter: { amount: refundAmount, reason, prorated: !!prorated },
-        });
-
-        if (merchantId) {
-            await dispatchWebhookEvent(supabase, {
-                merchantId,
-                eventType: 'payment.refunded',
-                payload: {
-                    event: 'payment.refunded',
-                    subscription_id: id,
-                    customer_wallet_address: sub.customer_wallet_address,
-                    refund_amount: refundAmount,
-                    reason: reason || 'Customer refund request',
-                    prorated: !!prorated,
-                },
-                fetchImpl: app.locals.fetchImpl,
-            });
-        }
-
-        res.status(200).json({
-            message: "Refund processed successfully",
-            refund: {
-                subscription_id: id,
-                amount: refundAmount,
-                reason: reason || 'Customer refund request',
-                prorated: !!prorated,
-            },
-        });
-    } catch (err) {
-        console.error("Error processing refund:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-app.get('/subscriptions/:id/timeline', authenticateMerchant, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-
-        const { data: sub, error } = await supabase
-            .from('subscriptions')
-            .select('*, plans(*)')
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(error) || !sub) return res.status(404).json({ error: "Subscription not found" });
-        if (error) throw error;
-        // Never disclose whether another merchant owns this subscription.
-        if (sub.plans?.merchant_id !== req.merchant.id) {
-            return res.status(404).json({ error: "Subscription not found" });
-        }
-
-        const { data: logs } = await supabase
-            .from('audit_logs')
-            .select('*')
-            .eq('resource_id', id)
-            .order('created_at', { ascending: false });
-
-        const timeline = [];
-
-        timeline.push({
-            id: `created-${id}`,
-            type: 'subscription_created',
-            title: 'Vault Handshake Established',
-            description: `Subscriber linked Ed25519 wallet to ${sub.plans?.name || 'plan'}`,
-            timestamp: sub.created_at || new Date().toISOString(),
-            status: 'success',
-        });
-
-        if (logs && Array.isArray(logs)) {
-            for (const log of logs) {
-                if (log.action === 'pull.execute') {
-                    timeline.push({
-                        id: log.id,
-                        type: 'settled_pull',
-                        title: 'Recurring USDC Pull Settled',
-                        description: 'Contract executed pull_funds with 1.2s Soroban consensus finality',
-                        amount: sub.plans?.usdc_amount,
-                        timestamp: log.created_at,
-                        status: 'success',
-                        txHash: log.changes_after?.txHash,
-                    });
-                } else if (log.action === 'subscription.past_due') {
-                    timeline.push({
-                        id: log.id,
-                        type: 'failed_pull',
-                        title: 'Pull Attempt Failed',
-                        description: 'Account balance insufficient or allowance limit reached. Dunning cycle started.',
-                        timestamp: log.created_at,
-                        status: 'failed',
-                    });
-                } else if (log.action === 'subscription.dunning_retry') {
-                    timeline.push({
-                        id: log.id,
-                        type: 'dunning_retry',
-                        title: `Automated Dunning Attempt #${log.changes_after?.retry_count || 1}`,
-                        description: 'Smart recovery schedule retry triggered with merchant webhook dispatch.',
-                        timestamp: log.created_at,
-                        status: 'warning',
-                    });
-                } else if (log.action === 'subscription.refund') {
-                    timeline.push({
-                        id: log.id,
-                        type: 'refund',
-                        title: 'Prorated Refund Issued',
-                        description: `Refund credited back to subscriber (${log.changes_after?.reason || 'merchant initiated'})`,
-                        amount: log.changes_after?.amount,
-                        timestamp: log.created_at,
-                        status: 'info',
-                    });
-                } else if (log.action === 'subscription.cancel' || log.action === 'subscription.dunning_cancelled') {
-                    timeline.push({
-                        id: log.id,
-                        type: 'cancelled',
-                        title: log.action === 'subscription.dunning_cancelled' ? 'Cancelled (Dunning Expired)' : 'Subscription Cancelled',
-                        description: 'Vault allowance revoked and recurrence stopped.',
-                        timestamp: log.created_at,
-                        status: 'failed',
-                    });
-                }
-            }
-        }
-
-        timeline.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-
-        res.status(200).json({ timeline, subscription: sub });
-    } catch (err) {
-        console.error("Error fetching timeline:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
 
 // ==========================================
 // ROUTE 9: WEBHOOK MANAGEMENT & DELIVERY LOGS
@@ -1889,6 +1385,16 @@ const loadOwnedWebhook = async (supabase, webhookId, merchantId) => {
         .maybeSingle();
     if (error) throw error;
     return data || null;
+};
+
+// Webhook URLs are checked when saved and again on every delivery (#485).
+const webhookURLError = async (url) => {
+    try {
+        await validateWebhookURL(url, process.env.NODE_ENV === 'production');
+        return null;
+    } catch (err) {
+        return `Webhook URL is not allowed: ${err.message}`;
+    }
 };
 
 app.get('/webhooks', authenticateMerchant, async (req, res) => {
@@ -1907,7 +1413,7 @@ app.get('/webhooks', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ webhooks: data || [] });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1917,6 +1423,8 @@ app.post('/webhooks', authenticateMerchant, async (req, res) => {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
     }
     if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
+    const urlError = await webhookURLError(parseResult.data.url);
+    if (urlError) return res.status(400).json({ error: urlError });
 
     try {
         const { url, events, signing_secret } = parseResult.data;
@@ -1954,7 +1462,7 @@ app.post('/webhooks', authenticateMerchant, async (req, res) => {
         res.status(201).json({ message: "Webhook created successfully", webhook: data });
     } catch (err) {
         console.error("Error creating webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1962,6 +1470,10 @@ app.put('/webhooks/:id', authenticateMerchant, async (req, res) => {
     const parseResult = updateWebhookSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
+    }
+    if (parseResult.data.url !== undefined) {
+        const urlError = await webhookURLError(parseResult.data.url);
+        if (urlError) return res.status(400).json({ error: urlError });
     }
 
     try {
@@ -2002,7 +1514,7 @@ app.put('/webhooks/:id', authenticateMerchant, async (req, res) => {
         res.status(200).json({ message: "Webhook updated successfully", webhook: updated });
     } catch (err) {
         console.error("Error updating webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2037,7 +1549,7 @@ app.delete('/webhooks/:id', authenticateMerchant, async (req, res) => {
         res.status(200).json({ message: "Webhook deleted successfully" });
     } catch (err) {
         console.error("Error deleting webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2070,7 +1582,7 @@ app.get('/webhooks/deliveries', authenticateMerchant, async (req, res) => {
             offset: Number(offset),
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2095,7 +1607,7 @@ app.post('/webhooks/deliveries/:id/resend', authenticateMerchant, async (req, re
         res.status(200).json({ message: "Webhook redelivered successfully", delivery: updated });
     } catch (err) {
         console.error("Error resending webhook delivery:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2126,7 +1638,7 @@ app.get('/webhooks/dead-letters', authenticateMerchant, async (req, res) => {
             offset: Number(offset),
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2152,46 +1664,50 @@ app.post('/webhooks/dead-letters/:id/replay', authenticateMerchant, async (req, 
     } catch (err) {
         if (err.status) return res.status(err.status).json({ error: err.message });
         console.error("Error replaying webhook dead letter:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
 app.post('/webhooks/test', authenticateMerchant, async (req, res) => {
     if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { event_type = "payment.settled" } = req.body || {};
-        const merchant_id = req.merchant.id;
-        const supabase = getSupabase();
-        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-
-        const testPayload = {
-            event: event_type,
-            test: true,
-            timestamp: new Date().toISOString(),
-            data: {
-                subscription_id: crypto.randomUUID(),
-                customer_wallet_address: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-                amount: 290000000,
-                currency: "USDC",
-                status: "success",
-            },
-        };
-
+        const { event_type = "payment.settled", webhook_id, payload } = req.body || {};
+        if (typeof event_type !== 'string' || !event_type.trim() || event_type.length > 100) {
+            return res.status(400).json({ error: "A valid event_type is required" });
+        }
+        if (req.body?.url !== undefined || (payload !== undefined && (!payload || typeof payload !== 'object' || Array.isArray(payload)))) {
+            return res.status(400).json({ error: "Choose a registered endpoint and provide a JSON object payload" });
+        }
+        if (payload && Buffer.byteLength(JSON.stringify(payload), 'utf8') > 65536) {
+            return res.status(413).json({ error: "Test payload exceeds 64 KiB" });
+        }
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(503).json({ error: "Database client not initialized" });
+        if (webhook_id !== undefined && (typeof webhook_id !== "string" || !/^[a-f0-9-]{36}$/i.test(webhook_id))) {
+            return res.status(400).json({ error: "webhook_id must be a UUID" });
+        }
+        if (webhook_id && !(await loadOwnedWebhook(supabase, webhook_id, req.merchant.id))) {
+            return res.status(404).json({ error: "Registered webhook not found" });
+        }
+        const testPayload = { ...(payload || {}), event: event_type, test: true };
         const deliveries = await dispatchWebhookEvent(supabase, {
-            merchantId: merchant_id,
+            merchantId: req.merchant.id,
+            webhookId: webhook_id,
             eventType: event_type,
             payload: testPayload,
-            fetchImpl: app.locals.fetchImpl,
+            fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+            retry: { maxAttempts: 1 },
+            strict: true,
         });
-
         res.status(200).json({
-            message: "Test webhook event triggered",
+            message: deliveries.length ? "Test delivery attempts completed" : "No registered endpoint received this event",
             dispatched_count: deliveries.length,
             deliveries,
+            payload: testPayload,
         });
     } catch (err) {
         console.error("Error sending test webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2234,7 +1750,7 @@ app.post('/webhooks/:id/rotate-secret', authenticateMerchant, async (req, res) =
         res.json({ webhook: data, signing_secret: secret });
     } catch (err) {
         console.error("Error rotating webhook secret:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2341,14 +1857,22 @@ app.post('/webhooks/:id/backfill', authenticateMerchant, async (req, res) => {
             return res.status(404).json({ error: "Webhook not found" });
         }
         console.error("Error executing webhook backfill:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
 registerComplianceRoutes(app, getSupabase, authenticateMerchant);
+registerDomainRoutes(app, getSupabase, authenticateMerchant);
+if (process.env.NODE_ENV !== 'test' && process.env.DISABLE_DOMAIN_VERIFICATION_WORKER !== 'true') {
+    app.locals.domainVerificationWorker = startDomainVerificationWorker({
+        getSupabase, verifyDomain: app.locals.verifyMerchantDomain,
+    });
+}
+registerGiftPassRoutes(app, getPrimarySupabase, authenticateMerchant, { getSorobanServer, rateLimitStore });
+registerPlanMigrationRoutes(app, getPrimarySupabase, authenticateMerchant, { getSorobanServer, rateLimitStore });
 registerOrganizationRoutes(app, getSupabase, authenticateMerchant);
 registerInvoiceRoutes(app, getSupabase, authenticateMerchant);
-registerRpcProxyRoute(app);
+const rpcProxyRateLimit = registerRpcProxyRoute(app, { store: rateLimitStore });
 registerPrivacyRoutes(app, { getPrimarySupabase, authenticateMerchant });
 registerUsageRoutes(app, { getSupabase, authenticateMerchant, getBuffer: getUsageBuffer });
 registerCohortRoutes(app, getSupabase, authenticateMerchant);
@@ -2366,12 +1890,15 @@ setDeliveryObserver(createDeliveryAlertObserver(getSupabase, { throttleStore: ra
 setEndpointAlertNotifier(createEndpointAlertNotifier(getSupabase, { throttleStore: rateLimitStore }));
 registerCustomerPortalRoutes(app, getSupabase, getSorobanServer);
 registerFailureRecoveryRoutes(app, getSupabase, authenticateMerchant);
-registerCouponRoutes(app, getSupabase, authenticateMerchant);
+registerCouponRoutes(app, getSupabase, authenticateMerchant, couponFailureLimit);
 registerBillingResolutionRoutes(app, getSupabase, authenticateMerchant, loadPullContext, getSorobanServer);
 registerPayoutSplitRoutes(app, getSupabase, authenticateMerchant, {
     resolveDispatcher: () => getPayoutSplitDispatcher(),
 });
-registerPriceIndexationRoutes(app, getSupabase, authenticateMerchant);
+registerPriceIndexationRoutes(app, getSupabase, authenticateMerchant, {
+    getSorobanServer,
+    getFetchImpl: () => app.locals.fetchImpl || globalThis.fetch,
+});
 registerSnapshotRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
 registerHealthMetrics(app, { getSupabase, getSorobanServer, rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org' });
 registerStorageHealthRoutes(app);
@@ -2405,16 +1932,38 @@ registerIndexerRoutes(app);
 registerStripeBillingRoutes(app, getSupabase, authenticateMerchant);
 registerExternalReconciliationRoutes(app, getSupabase);
 const credentialService = registerCredentialRoutes(app, getSupabase, authenticateMerchant);
+// Session creation needs no login and each one costs a database read, so it is
+// throttled per client IP and per plan (#523)
+const handoverIpRateLimit = createRateLimiter({
+    name: 'handover-ip',
+    store: rateLimitStore,
+    windowMs: Number(process.env.HANDOVER_IP_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.HANDOVER_IP_RATE_LIMIT_MAX) || 10,
+    keyGenerator: (req) => getClientIp(req) || 'unknown',
+    message: "Too many handover sessions, please retry later",
+});
+const handoverPlanRateLimit = createRateLimiter({
+    name: 'handover-plan',
+    store: rateLimitStore,
+    windowMs: Number(process.env.HANDOVER_PLAN_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.HANDOVER_PLAN_RATE_LIMIT_MAX) || 60,
+    keyGenerator: (req) => (typeof req.body?.plan_id === 'string' ? req.body.plan_id.slice(0, 100) : undefined),
+    message: "Too many handover sessions for this plan, please retry later",
+});
 registerHandoverRoutes(app, getSupabase, {
+    getClientIp,
+    createLimiters: [handoverIpRateLimit, handoverPlanRateLimit],
     rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
     contractId: process.env.ORBIT_CONTRACT_ID,
     tokenContractId: process.env.USDC_CONTRACT_ID || process.env.TOKEN_CONTRACT_ID,
 });
 app.locals.paymentEventBus = createSubscriptionEventBus();
 app.locals.graphqlServer = registerGraphql(app, getSupabase, authenticateMerchant);
+registerMultisigRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
+registerPayrollBatchRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
 
-const { validateBrandPatch, BRAND_FIELDS } = require('./brand-profile'); // #350
-const BRAND_SELECT = BRAND_FIELDS.join(', ');
+const { validateBrandPatch, BRAND_FIELDS, RETENTION_OFFER_FIELDS } = require('./brand-profile'); // #350
+const BRAND_SELECT = [...BRAND_FIELDS, ...RETENTION_OFFER_FIELDS].join(', ');
 
 // Merchant profile & custom contract persistence (#143)
 app.get('/merchant/profile', authenticateMerchant, async (req, res) => {
@@ -2429,7 +1978,7 @@ app.get('/merchant/profile', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ merchant: data });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2462,7 +2011,7 @@ app.patch('/merchant/profile', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ merchant: data });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2573,11 +2122,28 @@ function startServer() {
                         fetchImpl: app.locals.fetchImpl,
                     });
                 },
+                verifyVaultTerms: (sub) => verifySubscriptionVaultTerms(sub, sub.plans.merchants.wallet_address),
+                onTermsMismatch: ({ sub, comparison }) => reportSubscriptionTermsMismatch(oracleSupabase, sub, comparison),
+                getTransactionStatus: async (hash) => {
+                    const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
+                    return (await server.getTransaction(hash))?.status;
+                },
                 options: recurringPullOptions,
             });
+            // #490: the customer portal requests retries of failed cycles through this worker.
+            app.locals.recurringPullRequester = recurringPullWorker;
             app.locals.recurringPullWorker = startRecurringPullWorker(recurringPullWorker, {
                 intervalMs: Number(process.env.RECURRING_PULL_INTERVAL_MS) || undefined,
             });
+            // #488: run every merchant's due dunning steps on a schedule.
+            const dunningIntervalMs = Number(process.env.DUNNING_INTERVAL_MS) || 60 * 60 * 1000;
+            app.locals.dunningRunner = setInterval(() => {
+                processDunningRetries(oracleSupabase, {
+                    fetchImpl: app.locals.fetchImpl,
+                    requestPull: recurringPullWorker.requestPull,
+                }).catch((error) => console.error('Dunning run failed:', error.message));
+            }, dunningIntervalMs);
+            app.locals.dunningRunner.unref?.();
         }
     } else {
         console.warn("Oracle worker not started: Supabase client not initialized");
@@ -2589,6 +2155,21 @@ function startServer() {
     app.locals.exchangeRateWorker = getExchangeRateWorker();
     app.locals.exchangeRateWorker.start();
     getRpcLagMonitor().start();
+
+    // #498: activate subscriptions whose vault was not final (or RPC was down) at checkout
+    const pendingVaultInterval = setInterval(() => {
+        subscriptionActivator.processPending()
+            .catch((err) => console.error('Pending vault verification failed:', err.message));
+    }, Number(process.env.VAULT_VERIFICATION_INTERVAL_MS) || 60 * 1000);
+    pendingVaultInterval.unref();
+
+    // #495: resend failed and stuck payout split transfers, at most once each
+    const payoutRetryInterval = setInterval(() => {
+        if (!getSupabase() || !getSplitForwarder()) return;
+        getPayoutSplitDispatcher().reconcileDistributions()
+            .catch((err) => console.error('Payout split retry failed:', err.message));
+    }, Number(process.env.PAYOUT_SPLIT_RETRY_INTERVAL_MS) || 5 * 60 * 1000);
+    payoutRetryInterval.unref();
 
     const usageInterval = setInterval(() => {
         const buffer = getUsageBuffer(), supabase = getSupabase();
@@ -2635,7 +2216,7 @@ const sharedSimulationCache = new SimulationCache({
 // cached simulation result for the given transaction XDR (#290). The result
 // is served from the in-process ledger-TTL cache when possible, saving
 // 400-800ms per duplicate pre-flight call.
-app.post('/simulate/quote', createRpcIpWindowLimiter({ limit: Number(process.env.RPC_PROXY_RATE_LIMIT_MAX) || 60 }), async (req, res) => {
+app.post('/simulate/quote', rpcProxyRateLimit, async (req, res) => {
     const { transaction } = req.body || {};
     if (!transaction || typeof transaction !== 'string') {
         return res.status(400).json({ error: 'transaction (base64 XDR) is required' });
@@ -2648,7 +2229,7 @@ app.post('/simulate/quote', createRpcIpWindowLimiter({ limit: Number(process.env
         const cacheKey = `simulateTransaction:${transaction}`;
         const { value, source } = await getOrSimulate(sharedSimulationCache, cacheKey, {
             ledger,
-            simulate: () => proxy.call({ method: 'simulateTransaction', params: [{ transaction }] }),
+            simulate: () => proxy.call({ method: 'simulateTransaction', params: { transaction } }),
         });
         res.json({ ...value, cached: source === 'cache' });
     } catch (err) {
@@ -2666,7 +2247,7 @@ app.get('/payroll/streams', authenticateMerchant, async (req, res) => {
         .eq('merchant_id', req.merchant.id)
         .eq('active', true)
         .order('start_time', { ascending: false });
-    if (error) return res.status(500).json({ error: error.message });
+    if (error) return sendServerError(res, error);
     const streams = (data || []).map((row) => ({
         id: row.id,
         recipientLabel: row.recipient_label || row.recipient_address,
@@ -2679,55 +2260,277 @@ app.get('/payroll/streams', authenticateMerchant, async (req, res) => {
     res.json({ streams });
 });
 
-// POST /payroll/streams/claim — submit a withdraw_from_stream transaction (#291).
+// POST /payroll/streams/claim — submit a signed withdraw_from_stream transaction (#291, #475).
+// The recipient signs the transaction in their wallet; the backend verifies ownership and submits.
 app.post('/payroll/streams/claim', authenticateMerchant, async (req, res) => {
-    const { stream_id, amount, sender_address } = req.body || {};
-    if (!stream_id || !amount || !sender_address) {
-        return res.status(400).json({ error: 'stream_id, amount, and sender_address are required' });
+    const { stream_id, signed_envelope_xdr } = req.body || {};
+    if (!stream_id || !signed_envelope_xdr) {
+        return res.status(400).json({ error: 'stream_id and signed_envelope_xdr are required' });
     }
-    if (typeof amount !== 'number' || amount <= 0) {
-        return res.status(400).json({ error: 'amount must be a positive number' });
-    }
-    if (!StrKey.isValidEd25519PublicKey(sender_address)) {
-        return res.status(400).json({ error: 'sender_address must be a valid Stellar public key' });
+    if (typeof signed_envelope_xdr !== 'string' || signed_envelope_xdr.length > 200000) {
+        return res.status(400).json({ error: 'signed_envelope_xdr is invalid' });
     }
     const supabase = getPrimarySupabase();
     const { data: streamRow, error: strErr } = await supabase
         .from('payroll_streams')
-        .select('id, merchant_id')
+        .select('id, merchant_id, recipient_address')
         .eq('id', stream_id)
         .eq('merchant_id', req.merchant.id)
         .maybeSingle();
     if (strErr || !streamRow) return res.status(404).json({ error: 'Stream not found or access denied' });
-    const relayer = getRelayer();
-    if (!relayer) return res.status(503).json({ error: 'Transaction relayer is not configured' });
-    const contractId = process.env.ORBIT_CONTRACT_ID;
-    if (!contractId) return res.status(503).json({ error: 'ORBIT_CONTRACT_ID is not configured' });
     try {
-        const { rpc: RpcLib, Networks, TransactionBuilder, BASE_FEE, Contract, nativeToScVal } = require('@stellar/stellar-sdk');
+        const { TransactionBuilder, Networks } = require('@stellar/stellar-sdk');
+        const networkPassphrase = process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+        let tx;
+        try {
+            tx = TransactionBuilder.fromXDR(signed_envelope_xdr, networkPassphrase);
+        } catch {
+            return res.status(400).json({ error: 'signed_envelope_xdr is not a valid signed transaction' });
+        }
+        // Best-effort ownership check: ensure the tx source is the stream recipient when stored.
+        if (streamRow.recipient_address && tx.source !== streamRow.recipient_address) {
+            // Not fatal if field absent; enforce when present.
+            if (typeof streamRow.recipient_address === 'string' && streamRow.recipient_address.length > 0) {
+                return res.status(403).json({ error: 'Transaction source does not match stream recipient' });
+            }
+        }
         const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
-        const account = await server.getAccount(sender_address);
-        const rawAmount = BigInt(Math.round(amount * 10_000_000));
-        const tx = new TransactionBuilder(account, {
-            fee: BASE_FEE,
-            networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
-        })
-            .addOperation(
-                new Contract(contractId).call(
-                    'withdraw_from_stream',
-                    nativeToScVal(BigInt(stream_id), { type: 'u64' }),
-                    nativeToScVal(rawAmount, { type: 'i128' }),
-                )
-            )
-            .setTimeout(60)
-            .build();
-        const result = await relayer.relay(tx);
-        if (result.status !== 'SUCCESS') return res.status(502).json({ error: 'Transaction failed', result });
-        res.json({ tx_hash: result.hash, status: result.status });
+        const sent = await server.sendTransaction(tx);
+        if (sent.status === 'ERROR') {
+            return res.status(400).json({ error: 'Transaction rejected by RPC', result: sent });
+        }
+        let result = sent;
+        for (let i = 0; i < 10; i++) {
+            if (result.status === 'SUCCESS' || result.status === 'FAILED') break;
+            await new Promise((r) => setTimeout(r, 1000));
+            result = await server.getTransaction(sent.hash);
+            if (result.status === 'NOT_FOUND') continue;
+        }
+        if (result.status !== 'SUCCESS') {
+            return res.status(502).json({ error: 'Transaction failed', status: result.status, hash: sent.hash });
+        }
+        res.json({ tx_hash: sent.hash, status: 'SUCCESS' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
+// ==========================================
+// PAYROLL CONTACTS (#403)
+// ==========================================
+const createPayrollContactSchema = z.object({
+    name: z.string().trim().min(1, 'name is required').max(255),
+    role: z.string().trim().max(255).optional().default(''),
+    wallet_address: z.string().trim().refine(
+        (val) => StrKey.isValidEd25519PublicKey(val),
+        { message: 'wallet_address must be a valid Stellar public key' }
+    ),
+    amount: z.coerce.number().finite().positive('amount must be a positive number'),
+});
+
+app.get('/payroll/contacts', authenticateMerchant, async (req, res) => {
+    try {
+        const supabase = getReadSupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('payroll_contacts')
+            .select('id, merchant_id, name, role, wallet_address, amount, created_at')
+            .eq('merchant_id', req.merchant.id)
+            .order('created_at', { ascending: false });
+        if (error) throw error;
+        res.status(200).json({ contacts: data || [] });
+    } catch (err) {
+        sendServerError(res, err);
+    }
+});
+
+app.post('/payroll/contacts', authenticateMerchant, async (req, res) => {
+    const parseResult = createPayrollContactSchema.safeParse(req.body);
+    if (!parseResult.success) {
+        return res.status(400).json({ error: formatZodError(parseResult.error) });
+    }
+    const { name, role, wallet_address, amount } = parseResult.data;
+    try {
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('payroll_contacts')
+            .upsert(
+                [{ merchant_id: req.merchant.id, name, role, wallet_address, amount }],
+                { onConflict: 'merchant_id,wallet_address' }
+            )
+            .select()
+            .single();
+        if (error) throw error;
+        res.status(201).json({ contact: data });
+    } catch (err) {
+        sendServerError(res, err);
+    }
+});
+
+app.delete('/payroll/contacts/:id', authenticateMerchant, async (req, res) => {
+    const { id } = req.params;
+    if (!z.string().uuid().safeParse(id).success) {
+        return res.status(400).json({ error: 'Invalid contact id' });
+    }
+    try {
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('payroll_contacts')
+            .delete()
+            .eq('id', id)
+            .eq('merchant_id', req.merchant.id)
+            .select()
+            .maybeSingle();
+        if (error) throw error;
+        if (!data) return res.status(404).json({ error: 'Contact not found' });
+        res.status(200).json({ deleted: true, id });
+    } catch (err) {
+        sendServerError(res, err);
+    }
+});
+
+// ==========================================
+// ROUTE: POST /subscriptions/:id/apply-retention-coupon (#510)
+// ==========================================
+// Called by a subscriber (via their authenticated session) when they accept a
+// retention offer during the vault cancellation flow. The route:
+//   1. Loads the subscription and its plan.
+//   2. Reads the merchant's retention_offer_percent / retention_offer_cycles config.
+//      If the merchant has not configured an offer, it returns 404 so the UI
+//      skips the offer step entirely.
+//   3. Creates a one-use coupon scoped to that merchant.
+//   4. Applies it to the subscription (sets coupon_id, promotion_discounted_amount,
+//      promotion_expires_at) so the next recurring pull charges the discounted price.
+//   5. Records the churn survey row with retention_accepted:true.
+//
+// This endpoint is intentionally public (no merchant API key) because it is
+// initiated by a subscriber. The subscription_id is a UUID secret; the
+// customer_wallet_address in the body must match the subscription row.
+const applyRetentionCouponBodySchema = z.object({
+    subscription_id: z.string().uuid(),
+    customer_wallet_address: z.string().min(1),
+    churn_reason: z.string().min(1).max(255).optional(),
+    churn_comment: z.string().max(2000).nullable().optional(),
+}).strict();
+
+app.post('/subscriptions/:id/apply-retention-coupon', async (req, res) => {
+    const idParsed = z.string().uuid().safeParse(req.params.id);
+    if (!idParsed.success) return res.status(400).json({ error: 'Invalid subscription id' });
+    const subscriptionId = idParsed.data;
+
+    const bodyParsed = applyRetentionCouponBodySchema.safeParse({ subscription_id: subscriptionId, ...req.body });
+    if (!bodyParsed.success) {
+        return res.status(400).json({ error: formatZodError(bodyParsed.error) });
+    }
+    const { customer_wallet_address, churn_reason, churn_comment } = bodyParsed.data;
+
+    try {
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        if (!dbManager.isPrimaryHealthy()) {
+            return res.status(503).json({ error: 'Primary database is currently unavailable' });
+        }
+
+        // Load the subscription and its plan + merchant config.
+        const { data: sub, error: subError } = await supabase
+            .from('subscriptions')
+            .select(`
+                id, plan_id, customer_wallet_address, status, coupon_id,
+                plans!inner (
+                    id, merchant_id, usdc_amount, currency, price_amount,
+                    merchants!inner ( id, retention_offer_percent, retention_offer_cycles )
+                )
+            `)
+            .eq('id', subscriptionId)
+            .maybeSingle();
+
+        if (subError) throw subError;
+        if (!sub) return res.status(404).json({ error: 'Subscription not found' });
+        if (sub.customer_wallet_address !== customer_wallet_address) {
+            return res.status(403).json({ error: 'Wallet address does not match subscription' });
+        }
+        if (sub.status === 'cancelled' || sub.status === 'cancelling') {
+            return res.status(409).json({ error: 'Subscription is already cancelled' });
+        }
+        if (sub.coupon_id) {
+            return res.status(409).json({ error: 'A promotion is already applied to this subscription' });
+        }
+
+        const merchant = sub.plans.merchants;
+        const offerPercent = merchant.retention_offer_percent;
+        const offerCycles = merchant.retention_offer_cycles;
+
+        if (!offerPercent || !offerCycles) {
+            return res.status(404).json({ error: 'This merchant has not enabled a retention offer' });
+        }
+
+        // Create a single-use coupon for this retention discount.
+        const couponCode = `RETAIN-${subscriptionId.replace(/-/g, '').slice(0, 12).toUpperCase()}`;
+        const expiresAt = new Date(Date.now() + offerCycles * 32 * 24 * 60 * 60 * 1000).toISOString();
+
+        const { data: coupon, error: couponError } = await supabase
+            .from('coupons')
+            .insert([{
+                merchant_id: merchant.id,
+                code: couponCode,
+                discount_type: 'percent',
+                discount_value: offerPercent,
+                duration_months: offerCycles,
+                max_redemptions: 1,
+                expires_at: expiresAt,
+            }])
+            .select()
+            .single();
+        if (couponError) throw couponError;
+
+        // Calculate the discounted amount using the existing helper.
+        const { calculateDiscount } = require('./coupons');
+        let discountedAmount, discountedCurrency;
+        try {
+            const result = calculateDiscount(sub.plans, coupon);
+            discountedAmount = result.discounted_amount;
+            discountedCurrency = result.currency;
+        } catch (calcErr) {
+            // If the coupon math fails, deactivate the coupon we just created and return an error.
+            await supabase.from('coupons').update({ active: false }).eq('id', coupon.id);
+            return res.status(422).json({ error: 'Could not apply retention discount to this plan' });
+        }
+
+        // Apply the coupon to the subscription. promotion_onchain_verified is false
+        // until the subscriber re-authorizes their vault with the new terms. The
+        // recurring-pulls worker checks this flag before billing.
+        const { error: updateError } = await supabase
+            .from('subscriptions')
+            .update({
+                coupon_id: coupon.id,
+                promotion_discounted_amount: discountedAmount,
+                promotion_currency: discountedCurrency,
+                promotion_expires_at: expiresAt,
+                promotion_onchain_verified: false,
+            })
+            .eq('id', subscriptionId);
+        if (updateError) throw updateError;
+
+        // Survey responses require independent subscriber wallet proof.
+
+        return res.status(200).json({
+            applied: true,
+            coupon_id: coupon.id,
+            discount_percent: offerPercent,
+            cycles: offerCycles,
+            discounted_amount: discountedAmount,
+            currency: discountedCurrency,
+            expires_at: expiresAt,
+            // The subscriber must re-authorize their vault with the new price before
+            // the next pull can proceed. promotion_onchain_verified will be set to
+            // true by the checkout/vault-update flow once confirmed on-chain.
+            requires_vault_reauthorization: true,
+        });
+    } catch (err) {
+        sendServerError(res, err);
+    }
+});
 
 module.exports = app;

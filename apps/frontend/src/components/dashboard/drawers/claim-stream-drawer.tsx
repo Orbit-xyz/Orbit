@@ -3,7 +3,11 @@
 import { useState } from "react";
 import { connectFreighter } from "@/lib/freighter";
 import { formatStreamBalance } from "@/lib/stream-balance";
+import { ORBIT_API_URL, merchantRequestHeaders } from "@/lib/api";
 import type { PayrollStream } from "@/components/dashboard/views/streaming-payroll-panel";
+import { signTransaction } from "@stellar/freighter-api";
+import { Contract, TransactionBuilder, BASE_FEE, nativeToScVal, rpc } from "@stellar/stellar-sdk";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
 interface ClaimStreamDrawerProps {
   stream: PayrollStream;
@@ -60,10 +64,31 @@ export function ClaimStreamDrawer({
         const result = await submitClaim({ streamId: stream.id, amount, senderAddress: address });
         txHash = result.txHash;
       } else {
-        const res = await fetch("/api/payroll/streams/claim", {
+        const contractId = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID;
+        const rpcUrl = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
+        const networkPassphrase = STELLAR_NETWORK_PASSPHRASE;
+        if (!contractId) throw new Error("NEXT_PUBLIC_ORBIT_CONTRACT_ID is not configured");
+        const server = new rpc.Server(rpcUrl);
+        const account = await server.getAccount(address);
+        const rawAmount = BigInt(Math.round(amount * 10_000_000));
+        const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase })
+          .addOperation(
+            new Contract(contractId).call(
+              "withdraw_from_stream",
+              nativeToScVal(BigInt(stream.id), { type: "u64" }),
+              nativeToScVal(rawAmount, { type: "i128" })
+            )
+          )
+          .setTimeout(60)
+          .build();
+        const prepared = await server.prepareTransaction(tx);
+        const signed = await signTransaction(prepared.toXDR(), { address, networkPassphrase });
+        const signedXdr = typeof signed === "string" ? signed : (signed as { signedTxXdr?: string }).signedTxXdr;
+        if (!signedXdr) throw new Error("Wallet did not return a signed transaction");
+        const res = await fetch(new URL("/payroll/streams/claim", ORBIT_API_URL).toString(), {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ stream_id: stream.id, amount, sender_address: address }),
+          headers: merchantRequestHeaders(),
+          body: JSON.stringify({ stream_id: stream.id, signed_envelope_xdr: signedXdr }),
         });
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { error?: string };

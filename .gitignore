@@ -26,6 +26,8 @@ cache/
 # Backups & Temporary Directories
 _backup/
 scratch-test/
+# Exported chat/design attachments (screenshots, doc copies) never belong in the repo
+attached_assets/
 
 # Editor / OS files
 .DS_Store
@@ -34,5 +36,9 @@ Thumbs.db
 .idea/
 *.log
 *.swp
+playwright-report/
+test-results/
+
+# Playwright artifacts
 playwright-report/
 test-results/

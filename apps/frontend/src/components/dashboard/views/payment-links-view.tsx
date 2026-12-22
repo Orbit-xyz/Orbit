@@ -1,7 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Link2,
   Plus,
@@ -13,9 +13,15 @@ import {
   TrendingUp,
   Clock,
   Sparkles,
+  Loader2,
+  AlertCircle,
+  RefreshCw,
 } from "lucide-react";
 import { PriceDisplay } from "@/components/ui/price-display";
 import { PaymentLink } from "../dashboard-types";
+import { useAuth } from "@/lib/auth-context";
+import { fetchPaymentLinks } from "@/lib/api";
+import { mapApiPaymentLink } from "@/lib/payment-links";
 import { CreatePaymentLinkModal, HostedLink } from "../modals/create-payment-link-modal";
 import { PreviewLinkModal } from "../modals/preview-link-modal";
 
@@ -64,34 +70,53 @@ const SAMPLE_LINKS: PaymentLink[] = [
   },
 ];
 
+/** Same demo switch as the subscribers view: env flag, ?demo=true, or no signed-in user. */
+function detectDemoMode(userId: string | undefined): boolean {
+  if (typeof window !== "undefined") {
+    const demo = new URLSearchParams(window.location.search).get("demo");
+    if (demo === "true") return true;
+    if (demo === "false") return false;
+  }
+  return process.env.NEXT_PUBLIC_DEMO_MODE === "true" || !userId;
+}
+
 export function PaymentLinksView({ businessName }: PaymentLinksViewProps) {
   const t = useTranslations("Tables");
-  const [links, setLinks] = useState<PaymentLink[]>(SAMPLE_LINKS);
+  const { user } = useAuth();
+  const [isDemo] = useState(() => detectDemoMode(user?.id));
+  const [links, setLinks] = useState<PaymentLink[]>(() => (isDemo ? SAMPLE_LINKS : []));
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">(isDemo ? "ready" : "loading");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  const reload = useCallback(() => setReloadToken((n) => n + 1), []);
+
+  // Outside demo mode, links come from the Merchant API so they persist across reloads.
+  useEffect(() => {
+    if (isDemo) return;
+    const controller = new AbortController();
+    setLoadState("loading");
+    setLoadError(null);
+    fetchPaymentLinks(controller.signal)
+      .then((items) => {
+        setLinks(items.map((item) => mapApiPaymentLink(item)));
+        setLoadState("ready");
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        setLoadError(reason instanceof Error ? reason.message : "Failed to load payment links");
+        setLoadState("error");
+      });
+    return () => controller.abort();
+  }, [isDemo, reloadToken, user?.id]);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterType, setFilterType] = useState<"all" | "recurring" | "one_time">("all");
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [previewLink, setPreviewLink] = useState<PaymentLink | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const handleCreateLink = (link: HostedLink | PaymentLink) => {
-    if ("amount" in link) {
-      setLinks((prev) => [link, ...prev]);
-    } else {
-      const mapped: PaymentLink = {
-        id: link.id,
-        title: link.title,
-        amount: link.plans?.usdc_amount ? Number(link.plans.usdc_amount) / 1e7 : 50.0,
-        currency: link.plans?.currency || "USDC",
-        type: "recurring",
-        intervalDays: link.plans?.interval_seconds ? Math.round(link.plans.interval_seconds / 86400) : 30,
-        url: typeof window !== "undefined" ? `${window.location.origin}/pay/${link.id}` : `https://orbit.network/pay/${link.id}`,
-        clicks: 0,
-        conversions: 0,
-        network: "stellar-testnet",
-        status: "active",
-      };
-      setLinks((prev) => [mapped, ...prev]);
-    }
+  const handleCreateLink = (link: HostedLink) => {
+    const mapped = mapApiPaymentLink(link);
+    setLinks((prev) => [mapped, ...prev.filter((l) => l.id !== mapped.id)]);
   };
 
   const copyUrl = (rawUrl: string, id: string) => {
@@ -236,8 +261,29 @@ export function PaymentLinksView({ businessName }: PaymentLinksViewProps) {
       </div>
 
       {/* 4. Payment Links Table */}
+      {isDemo && (
+        <p className="text-[11px] text-neutral-500">
+          Demo mode: showing sample links. Links you create are saved through the Merchant API.
+        </p>
+      )}
       <div className="rounded-xl border border-black/10 bg-white overflow-hidden shadow-xs">
-        {filteredLinks.length > 0 ? (
+        {loadState === "loading" ? (
+          <div className="py-16 text-center text-xs text-neutral-500" role="status">
+            <Loader2 size={16} className="inline animate-spin mr-2" />
+            Loading payment links…
+          </div>
+        ) : loadState === "error" ? (
+          <div role="alert" className="py-12 px-6 text-center">
+            <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto mb-3">
+              <AlertCircle size={22} />
+            </div>
+            <h4 className="font-semibold text-black text-sm">Could not load payment links</h4>
+            <p className="text-xs text-neutral-500 max-w-sm mx-auto mt-1 leading-relaxed">{loadError}</p>
+            <button onClick={reload} className="button button-secondary text-xs h-9 px-4 mt-4 inline-flex items-center gap-1.5">
+              <RefreshCw size={13} /> Retry
+            </button>
+          </div>
+        ) : filteredLinks.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-neutral-50/80 border-b border-black/10 text-neutral-500 uppercase tracking-wider font-semibold text-[10px]">

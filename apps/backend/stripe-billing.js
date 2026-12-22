@@ -252,7 +252,7 @@ const formatUnits = (minor, decimals) => (Number(minor) / 10 ** decimals).toFixe
 async function unifiedBillingSummary(supabase, merchantId) {
     const [crypto, fiat] = await Promise.all([
         supabase.from('subscriptions')
-            .select('id, status, plans!inner(merchant_id, usdc_amount, interval_seconds)')
+            .select('id, status, agreed_usdc_amount, plans!inner(merchant_id, usdc_amount, interval_seconds)')
             .eq('plans.merchant_id', merchantId)
             .eq('status', 'active'),
         supabase.from('fiat_subscriptions')
@@ -266,7 +266,8 @@ async function unifiedBillingSummary(supabase, merchantId) {
     let cryptoMrrUnits = 0;
     for (const sub of crypto.data || []) {
         const interval = Number(sub.plans?.interval_seconds);
-        const amount = Number(sub.plans?.usdc_amount);
+        // What the customer's vault charges (#500), not the plan's current price
+        const amount = Number(sub.agreed_usdc_amount ?? sub.plans?.usdc_amount);
         if (interval > 0 && Number.isFinite(amount)) cryptoMrrUnits += (amount * SECONDS_PER_MONTH) / interval;
     }
 

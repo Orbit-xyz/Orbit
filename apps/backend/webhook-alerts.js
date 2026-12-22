@@ -1,5 +1,7 @@
+const { sendServerError } = require('./server-error');
 const crypto = require('crypto');
 const { z } = require('zod');
+const { safeOutboundRequest } = require('./webhook-security');
 
 // Rolling window used for the per-endpoint failure rate (15 minutes).
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
@@ -204,11 +206,14 @@ const buildIncidentAlert = (transition, { frontendUrl } = {}) => {
     };
 };
 
+// Alert destinations are merchant-controlled URLs, so they go through the
+// same SSRF-safe request path as webhook deliveries.
 const postJson = async (fetchImpl, url, body, headers = {}) => {
-    const res = await fetchImpl(url, {
+    const res = await safeOutboundRequest(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify(body),
+        fetchImpl,
     });
     if (!res.ok) throw new Error(`${res.status} from alert destination`);
     return res;
@@ -385,7 +390,7 @@ const registerWebhookAlertRoutes = (app, getSupabase, authenticateMerchant) => {
             .from('webhook_alert_channels')
             .select('id, type, config, active, created_at')
             .eq('merchant_id', req.merchant.id);
-        if (error) return res.status(500).json({ error: error.message });
+        if (error) return sendServerError(res, error);
         res.json({ channels: data || [] });
     });
 
@@ -399,7 +404,7 @@ const registerWebhookAlertRoutes = (app, getSupabase, authenticateMerchant) => {
             .insert([{ merchant_id: req.merchant.id, type: parsed.data.type, config: parsed.data.config, active: true }])
             .select('id, type, config, active, created_at')
             .single();
-        if (error) return res.status(500).json({ error: error.message });
+        if (error) return sendServerError(res, error);
         res.status(201).json({ channel: data });
     });
 
@@ -411,7 +416,7 @@ const registerWebhookAlertRoutes = (app, getSupabase, authenticateMerchant) => {
             .delete()
             .eq('id', req.params.id)
             .eq('merchant_id', req.merchant.id);
-        if (error) return res.status(500).json({ error: error.message });
+        if (error) return sendServerError(res, error);
         res.status(204).end();
     });
 };

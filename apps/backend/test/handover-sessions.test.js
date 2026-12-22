@@ -5,8 +5,9 @@ import {
 } from '@stellar/stellar-sdk';
 
 const require = createRequire(import.meta.url);
-const { createHandoverService, matchingVaultEvent, HANDOVER_TTL_MS } =
-  require('../handover-sessions.js');
+const {
+  createHandoverService, matchingVaultEvent, HANDOVER_TTL_MS, MAX_OPEN_PER_CLIENT,
+} = require('../handover-sessions.js');
 
 const merchant = Keypair.random().publicKey();
 const subscriber = Keypair.random().publicKey();
@@ -53,14 +54,16 @@ function mockDb() {
   };
 }
 
-function makeService({ clock = 1000, txn = confirmed(), db = mockDb() } = {}) {
+function makeService({
+  clock = 1000, txn = confirmed(), db = mockDb(), ledgerCalls = { count: 0 },
+} = {}) {
   let time = clock;
   const service = createHandoverService({
     supabaseProvider: () => db,
     rpcUrl: 'https://rpc.example.com', contractId: contract, tokenContractId: token,
     redisUrl: '', now: () => time,
     serverFactory: () => ({
-      async getLatestLedger() { return { sequence: 110 }; },
+      async getLatestLedger() { ledgerCalls.count += 1; return { sequence: 110 }; },
       async getTransaction() { return txn; },
     }),
   });
@@ -128,6 +131,63 @@ describe('verified five-minute cross-device handover', () => {
     await expect(service.complete(created.id, {
       tx_hash: txHash, customer_wallet_address: subscriber, subscription_id: subscriptionId,
     })).rejects.toThrow(/matching confirmed/i);
+    await service.close();
+  });
+});
+
+describe('handover session creation limits (#523)', () => {
+  it('stops one client taking every slot while other clients still get sessions', async () => {
+    const { service } = makeService();
+    const attacker = '203.0.113.7';
+    let created = 0;
+    let refused = 0;
+    for (let i = 0; i < 1100; i += 1) {
+      try {
+        await service.create(planId, attacker);
+        created += 1;
+      } catch (error) {
+        expect(error.status).toBe(429);
+        refused += 1;
+      }
+    }
+    expect(created).toBe(MAX_OPEN_PER_CLIENT);
+    expect(refused).toBe(1100 - MAX_OPEN_PER_CLIENT);
+    const customer = await service.create(planId, '198.51.100.20');
+    expect(customer.status).toBe('pending');
+    await service.close();
+  });
+
+  it('frees a client\'s slots when its sessions expire', async () => {
+    const { service, tick } = makeService();
+    for (let i = 0; i < MAX_OPEN_PER_CLIENT; i += 1) await service.create(planId, 'client-a');
+    await expect(service.create(planId, 'client-a')).rejects.toThrow(/too many open/i);
+    tick(HANDOVER_TTL_MS + 1);
+    await expect(service.create(planId, 'client-a')).resolves.toMatchObject({ status: 'pending' });
+    await service.close();
+  });
+
+  it('does not keep a slot for a request that fails', async () => {
+    const missing = { from: () => ({ select() { return this; }, eq() { return this; }, async maybeSingle() { return { data: null, error: null }; } }) };
+    const { service } = makeService({ db: missing });
+    for (let i = 0; i < MAX_OPEN_PER_CLIENT + 3; i += 1) {
+      await expect(service.create(planId, 'client-b')).rejects.toThrow(/plan not found/i);
+    }
+    await service.close();
+  });
+
+  it('reads the latest ledger once for sessions opened close together', async () => {
+    const ledgerCalls = { count: 0 };
+    const { service, tick } = makeService({ ledgerCalls });
+    await Promise.all([
+      service.create(planId, 'client-c'),
+      service.create(planId, 'client-d'),
+      service.create(planId, 'client-e'),
+    ]);
+    await service.create(planId, 'client-f');
+    expect(ledgerCalls.count).toBe(1);
+    tick(10_000);
+    await service.create(planId, 'client-g');
+    expect(ledgerCalls.count).toBe(2);
     await service.close();
   });
 });

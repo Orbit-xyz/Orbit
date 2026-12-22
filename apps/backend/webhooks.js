@@ -1,9 +1,6 @@
 const crypto = require("crypto");
 const { z } = require("zod");
-const {
-  validateWebhookURL,
-  dispatchSecureWebhook,
-} = require("./webhook-security");
+const { deliverToMerchantURL } = require("./webhook-security");
 const { recordWebhookDelivery } = require("./health-metrics");
 const { WebhookCircuitBreaker, STATUS: ENDPOINT_STATUS } = require("./webhook-circuit-breaker");
 
@@ -188,34 +185,15 @@ const defaultSchedule = (fn, delayMs) => {
   return timer;
 };
 
-// One HTTP attempt. Non-2xx responses, network errors and timeouts are failures.
+// One HTTP attempt. Non-2xx responses, blocked URLs, network errors and
+// timeouts are failures. The URL is re-checked and pinned on every attempt.
 const postWebhook = async (fetchImpl, url, headers, payloadString, timeoutMs = WEBHOOK_TIMEOUT_MS) => {
   if (typeof fetchImpl !== "function" || !url) {
-    return { ok: true, responseStatus: 200, responseBody: '{"received":true}' };
+    return { ok: false, responseStatus: 0, responseBody: "Webhook transport is unavailable", responseHeaders: {}, latencyMs: 0 };
   }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers,
-      body: payloadString,
-      signal: controller.signal,
-    });
-    return {
-      ok: Boolean(res.ok),
-      responseStatus: res.status,
-      responseBody: await res.text().catch(() => ""),
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      responseStatus: 500,
-      responseBody: err?.name === "AbortError" ? "Request timed out" : err?.message || "Connection error",
-    };
-  } finally {
-    clearTimeout(timeout);
-  }
+  const started = Date.now();
+  const result = await deliverToMerchantURL(url, { headers, body: payloadString, fetchImpl, timeout: timeoutMs });
+  return { ...result, latencyMs: Math.max(0, Date.now() - started) };
 };
 
 /**
@@ -433,7 +411,7 @@ const notifyDeliveryObserver = (event) => {
  */
 const dispatchWebhookEvent = async (
   supabase,
-  { merchantId, eventType, payload, fetchImpl = globalThis.fetch, retry },
+  { merchantId, eventType, payload, webhookId, strict = false, fetchImpl = globalThis.fetch, retry },
 ) => {
   if (!supabase || !merchantId) return [];
 
@@ -444,11 +422,11 @@ const dispatchWebhookEvent = async (
       .eq("merchant_id", merchantId)
       .eq("active", true);
 
-    if (error || !webhooks || webhooks.length === 0) {
-      return [];
-    }
+    if (error) throw error;
+    if (!webhooks || webhooks.length === 0) return [];
 
     const matchingWebhooks = webhooks.filter((wh) => {
+      if (webhookId && wh.id !== webhookId) return false;
       if (!wh.events || !Array.isArray(wh.events)) return true;
       return wh.events.includes("*") || wh.events.includes(eventType);
     });
@@ -459,9 +437,11 @@ const dispatchWebhookEvent = async (
     const retryConfig = { ...retryConfigFromEnv(), ...retry };
 
     for (const wh of matchingWebhooks) {
+      if (strict && !wh.signing_secret) throw Object.assign(new Error("This endpoint has no signing secret; register it again"), { status: 409 });
       const webhook = { ...wh, signing_secret: wh.signing_secret || generateSigningSecret() };
       const deliveryId = crypto.randomUUID();
       if (endpointBreaker.status(wh.url) === ENDPOINT_STATUS.PAUSED) {
+        if (strict) throw Object.assign(new Error("This endpoint is paused by the circuit breaker; resume it before testing"), { status: 409 });
         const archived = await moveToDeadLetterQueue(supabase, {
           deliveryId, webhook, merchantId, eventType, payload,
           attemptCount: 0, responseStatus: null,
@@ -483,7 +463,7 @@ const dispatchWebhookEvent = async (
       });
 
       // First attempt inline; any retries run later on timers (#229)
-      const { ok, responseStatus, responseBody } = await postWebhook(
+      const { ok, responseStatus, responseBody, responseHeaders, latencyMs } = await postWebhook(
         fetchImpl,
         wh.url,
         headers,
@@ -505,6 +485,9 @@ const dispatchWebhookEvent = async (
             event_type: eventType,
             payload,
             request_headers: headers,
+            request_body: payloadString,
+            response_headers: responseHeaders || {},
+            latency_ms: latencyMs,
             response_status: responseStatus,
             response_body: responseBody,
             attempt_count: 1,
@@ -517,8 +500,9 @@ const dispatchWebhookEvent = async (
         .select()
         .single();
 
+      if (strict && deliveryErr) throw deliveryErr;
       if (!deliveryErr && deliveryRecord) {
-        deliveries.push(deliveryRecord);
+        deliveries.push({ ...deliveryRecord, webhooks: { url: wh.url }, request_body: payloadString, response_headers: responseHeaders || {}, latency_ms: latencyMs });
       }
 
       if (willRetry) {
@@ -555,6 +539,7 @@ const dispatchWebhookEvent = async (
     return deliveries;
   } catch (err) {
     console.error("Error dispatching webhook event:", err);
+    if (strict) throw err;
     return [];
   }
 };
@@ -597,20 +582,10 @@ const resendWebhookDelivery = async (
 
   try {
     if (typeof fetchImpl === "function" && destinationUrl) {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 6000);
-
-      const res = await fetchImpl(destinationUrl, {
-        method: "POST",
-        headers,
-        body: payloadString,
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-
-      responseStatus = res.status;
-      responseBody = await res.text().catch(() => "");
-      status = res.ok ? "success" : "failed";
+      const result = await postWebhook(fetchImpl, destinationUrl, headers, payloadString);
+      responseStatus = result.responseStatus;
+      responseBody = result.responseBody;
+      status = result.ok ? "success" : "failed";
     } else {
       responseStatus = 200;
       responseBody = '{"received":true,"resend":true}';
@@ -810,27 +785,17 @@ const replayWebhookEvents = async (
 
     try {
       if (typeof fetchImpl === "function" && wh.url) {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 6000);
-
-        const res = await fetchImpl(wh.url, {
-          method: "POST",
-          headers,
-          body: payloadString,
-          signal: controller.signal,
-        });
-        clearTimeout(timeout);
-
-        responseStatus = res.status;
-        responseBody = await res.text().catch(() => "");
-        status = res.ok ? "success" : "failed";
+        const result = await postWebhook(fetchImpl, wh.url, headers, payloadString);
+        responseStatus = result.responseStatus;
+        responseBody = result.responseBody;
+        status = result.ok ? "success" : "failed";
       } else {
-        responseStatus = 200;
-        responseBody = '{"received":true,"replay":true}';
-        status = "success";
+        responseStatus = 0;
+        responseBody = "Webhook transport unavailable";
+        status = "failed";
       }
     } catch (fetchErr) {
-      responseStatus = 500;
+      responseStatus = 0;
       responseBody = fetchErr.message || "Connection error";
       status = "failed";
     }

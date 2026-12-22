@@ -1,11 +1,10 @@
-const crypto = require('crypto');
 const { ApolloServer } = require('@apollo/server');
 const { expressMiddleware } = require('@as-integrations/express5');
 const { buildSubgraphSchema } = require('@apollo/subgraph');
 const { parse, GraphQLError } = require('graphql');
 const DataLoader = require('dataloader');
-const { Keypair, StrKey } = require('@stellar/stellar-sdk');
-const { parseApiKey, hashApiKey } = require('./apiKeys');
+const { StrKey } = require('@stellar/stellar-sdk');
+const { parseApiKey, hashApiKey, resolveKeyRole } = require('./apiKeys');
 
 const typeDefs = parse(`
   extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
@@ -50,7 +49,7 @@ const typeDefs = parse(`
   input Pagination { limit: Int = 50, offset: Int = 0 }
   input Timeframe { from: String!, to: String! }
   type SubscriptionPage { nodes: [Subscription!]!, total: Int!, limit: Int!, offset: Int! }
-  type Analytics { activeSubscribers: Int!, settledPayments: Int!, settledAmount: String!, from: String!, to: String! }
+  type Analytics { activeSubscribers: Int!, settledPayments: Int!, settledAmount: String!, refunds: Int!, refundedAmount: String!, netAmount: String!, from: String!, to: String! }
   type PaymentSettlement {
     id: ID!
     merchantId: ID!
@@ -247,7 +246,14 @@ const resolvers = {
             const { data } = await rows(ctx.supabase.rpc('merchant_analytics', {
                 p_merchant_id: ctx.merchant.id, p_from: from.toISOString(), p_to: to.toISOString(),
             }));
-            return { ...data, from: from.toISOString(), to: to.toISOString() };
+            return {
+                refunds: 0,
+                refundedAmount: '0',
+                netAmount: data?.settledAmount ?? '0',
+                ...data,
+                from: from.toISOString(),
+                to: to.toISOString(),
+            };
         },
     },
     Merchant: {
@@ -280,37 +286,14 @@ const resolvers = {
 };
 
 function registerGraphql(app, getSupabase, authenticateMerchant) {
-    const challenges = new Map();
-    app.post('/auth/wallet/challenge', (req, res) => {
-        const address = req.body?.address;
-        if (!StrKey.isValidEd25519PublicKey(address || '')) return res.status(400).json({ error: 'Invalid wallet address' });
-        for (const [nonce, challenge] of challenges) if (challenge.expires <= Date.now()) challenges.delete(nonce);
-        if (challenges.size >= 10000) return res.status(429).json({ error: 'Too many pending wallet challenges' });
-        const nonce = crypto.randomBytes(32).toString('hex');
-        const expires = Date.now() + 300000;
-        const message = `Orbit merchant analytics\nWallet: ${address}\nNonce: ${nonce}\nExpires: ${new Date(expires).toISOString()}`;
-        challenges.set(nonce, { address, expires, message });
-        res.json({ nonce, message, expires_at: new Date(expires).toISOString() });
-    });
+    // Wallet sign-in routes live only in routes/wallet-auth.js (#525).
+
     const authenticate = async (req, res, next) => {
-        if (!req.get('Authorization')?.startsWith('Wallet ')) return authenticateMerchant[0](req, res, () => authenticateMerchant[1](req, res, next));
-        const [nonce, encoded] = req.get('Authorization').slice(7).split(':');
-        const challenge = challenges.get(nonce);
-        challenges.delete(nonce); // one-use proof; no replay window
-        try {
-            if (!challenge || challenge.expires < Date.now() || !encoded ||
-                !Keypair.fromPublicKey(challenge.address).verifyMessage(challenge.message, Buffer.from(encoded, 'base64'))) {
-                return res.status(401).json({ error: 'Invalid or expired wallet proof' });
-            }
-            const supabase = getSupabase();
-            if (!supabase) return res.status(503).json({ error: 'Supabase client not initialized' });
-            const { data, error } = await supabase.from('merchants').select('id,name,wallet_address')
-                .eq('wallet_address', challenge.address).maybeSingle();
-            if (error) throw error;
-            if (!data) return res.status(401).json({ error: 'Wallet is not a registered merchant' });
-            req.merchant = data;
-            next();
-        } catch { res.status(401).json({ error: 'Wallet authentication failed' }); }
+        const run = (index) => {
+            if (index >= authenticateMerchant.length) return next();
+            return authenticateMerchant[index](req, res, () => run(index + 1));
+        };
+        run(0);
     };
     const schema = buildSubgraphSchema([{ typeDefs, resolvers }]);
     const server = new ApolloServer({ schema,
@@ -373,16 +356,36 @@ function registerGraphql(app, getSupabase, authenticateMerchant) {
                 const header = ctx.connectionParams?.authorization || ctx.connectionParams?.Authorization;
                 const token = typeof header === 'string' && /^Bearer\s+(\S+)$/i.exec(header)?.[1];
                 const parsed = token && parseApiKey(token);
-                if (!parsed) throw new Error('Authentication required');
                 const supabase = getSupabase();
                 if (!supabase) throw new Error('Authentication service unavailable');
+                if (!parsed && /^oms_[0-9a-f]{64}$/.test(token || '')) {
+                    const { data: session, error } = await supabase.from('merchant_sessions')
+                        .select('expires_at,revoked_at,merchants(id,name,wallet_address)')
+                        .eq('token_hash', hashApiKey(token))
+                        .maybeSingle();
+                    if (error || !session || session.revoked_at ||
+                        new Date(session.expires_at).getTime() <= Date.now() || !session.merchants) {
+                        throw new Error('Invalid or expired wallet session');
+                    }
+                    ctx.extra.merchant = session.merchants;
+                    return;
+                }
+                if (!parsed) throw new Error('Authentication required');
                 const { data: key, error } = await supabase.from('api_keys')
-                    .select('key_prefix,environment,revoked_at,merchants(id,name,wallet_address)')
+                    .select('key_prefix,environment,revoked_at,organization_member_wallet,organization_id,merchants(id,name,wallet_address)')
                     .eq('key_hash', hashApiKey(token)).maybeSingle();
                 if (error || !key || key.revoked_at || !key.merchants ||
                     key.key_prefix !== parsed.prefix || key.environment !== parsed.environment) {
                     throw new Error('Invalid or revoked API key');
                 }
+                // A removed member's key cannot open the stream (#486); every
+                // remaining role may read the settlement feed.
+                const role = await resolveKeyRole(supabase, {
+                    merchantId: key.merchants.id,
+                    memberWallet: key.organization_member_wallet,
+                    organizationId: key.organization_id,
+                });
+                if (!role) throw new Error('Invalid or revoked API key');
                 ctx.extra.merchant = key.merchants;
             },
             context: (ctx) => ({

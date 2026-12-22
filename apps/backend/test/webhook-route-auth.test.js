@@ -154,3 +154,45 @@ describe('webhook routes only see the key\'s own merchant', () => {
     expect(res.body.audit_logs.map((l) => l.id)).toEqual(['log-b']);
   });
 });
+
+describe('real webhook tester evidence (#467)', () => {
+  it('returns the actual HTTP 500 response, headers, measured latency, and edited request body', async () => {
+    db.tables.webhooks[0].url = 'https://93.184.216.34/hook';
+    app.locals.fetchImpl = vi.fn().mockResolvedValue({
+      ok: false, status: 500, headers: new Headers({ 'content-type': 'text/plain', 'x-receiver': 'test' }),
+      text: async () => 'receiver rejected edited payload',
+    });
+    const response = await request(app).post('/webhooks/test').set('Authorization', keyA.header)
+      .send({ webhook_id: webhookA, event_type: 'payment.settled', payload: { custom: 'edited' } });
+    expect(response.status).toBe(200);
+    expect(response.body.dispatched_count).toBe(1);
+    const delivery = response.body.deliveries[0];
+    expect(delivery.response_status).toBe(500);
+    expect(delivery.status).not.toBe('success');
+    expect(delivery.response_body).toBe('receiver rejected edited payload');
+    expect(delivery.response_headers['x-receiver']).toBe('test');
+    expect(delivery.latency_ms).toBeGreaterThanOrEqual(0);
+    expect(JSON.parse(delivery.request_body)).toMatchObject({ custom: 'edited', test: true });
+    expect(app.locals.fetchImpl.mock.calls[0][1].body).toBe(delivery.request_body);
+  });
+  it('reports no matching endpoint and refuses arbitrary or other-merchant destinations', async () => {
+    db.tables.webhooks[0].events = ['subscription.created'];
+    const none = await request(app).post('/webhooks/test').set('Authorization', keyA.header)
+      .send({ webhook_id: webhookA, event_type: 'payment.settled', payload: {} });
+    expect(none.body.dispatched_count).toBe(0);
+    expect(none.body.message).toMatch(/No registered endpoint/);
+    expect((await request(app).post('/webhooks/test').set('Authorization', keyA.header)
+      .send({ url: 'http://127.0.0.1', payload: {} })).status).toBe(400);
+    expect((await request(app).post('/webhooks/test').set('Authorization', keyA.header)
+      .send({ webhook_id: webhookB, payload: {} })).status).toBe(404);
+    expect(app.locals.fetchImpl).not.toHaveBeenCalled();
+  });
+  it('records SSRF rejection as a failed delivery with no fabricated HTTP status', async () => {
+    db.tables.webhooks[0].url = 'http://127.0.0.1/internal';
+    const response = await request(app).post('/webhooks/test').set('Authorization', keyA.header)
+      .send({ webhook_id: webhookA, payload: {} });
+    expect(response.body.deliveries[0].response_status).toBe(0);
+    expect(response.body.deliveries[0].status).not.toBe('success');
+    expect(app.locals.fetchImpl).not.toHaveBeenCalled();
+  });
+});

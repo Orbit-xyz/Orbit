@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import brand from '../brand-profile.js';
 
-const { validateBrandPatch, BRAND_FIELDS } = brand;
+const { validateBrandPatch, BRAND_FIELDS, RETENTION_OFFER_FIELDS } = brand;
 
 describe('validateBrandPatch (#350)', () => {
   it('ignores fields that are not brand fields and leaves absent fields alone', () => {
@@ -68,5 +68,62 @@ describe('validateBrandPatch (#350)', () => {
       'banner_url',
       'accent_color',
     ]);
+  });
+});
+
+describe('validateBrandPatch — retention offer fields (#510)', () => {
+  it('accepts valid retention offer percent and cycles', () => {
+    const result = validateBrandPatch({ retention_offer_percent: 50, retention_offer_cycles: 2 });
+    expect(result).toEqual({ ok: true, patch: { retention_offer_percent: 50, retention_offer_cycles: 2 } });
+  });
+
+  it('accepts string numbers for retention fields (coerces to integer)', () => {
+    const result = validateBrandPatch({ retention_offer_percent: '20', retention_offer_cycles: '3' });
+    expect(result).toEqual({ ok: true, patch: { retention_offer_percent: 20, retention_offer_cycles: 3 } });
+  });
+
+  it('clears the offer when both fields are null', () => {
+    const result = validateBrandPatch({ retention_offer_percent: null, retention_offer_cycles: null });
+    expect(result).toEqual({ ok: true, patch: { retention_offer_percent: null, retention_offer_cycles: null } });
+  });
+
+  it('rejects retention_offer_percent of 0', () => {
+    const result = validateBrandPatch({ retention_offer_percent: 0 });
+    expect(result.ok).toBe(false);
+    expect(result.errors.retention_offer_percent).toMatch(/1 and 99/);
+  });
+
+  it('rejects retention_offer_percent of 100', () => {
+    const result = validateBrandPatch({ retention_offer_percent: 100 });
+    expect(result.ok).toBe(false);
+    expect(result.errors.retention_offer_percent).toMatch(/1 and 99/);
+  });
+
+  it('rejects retention_offer_cycles of 0', () => {
+    const result = validateBrandPatch({ retention_offer_cycles: 0 });
+    expect(result.ok).toBe(false);
+    expect(result.errors.retention_offer_cycles).toMatch(/1 and 12/);
+  });
+
+  it('rejects retention_offer_cycles greater than 12', () => {
+    const result = validateBrandPatch({ retention_offer_cycles: 13 });
+    expect(result.ok).toBe(false);
+    expect(result.errors.retention_offer_cycles).toMatch(/1 and 12/);
+  });
+
+  it('rejects non-integer retention_offer_percent', () => {
+    const result = validateBrandPatch({ retention_offer_percent: 10.5 });
+    expect(result.ok).toBe(false);
+  });
+
+  it('ignores retention fields when not present', () => {
+    const result = validateBrandPatch({ tagline: 'Hello' });
+    expect(result).toEqual({ ok: true, patch: { tagline: 'Hello' } });
+    expect(result.patch).not.toHaveProperty('retention_offer_percent');
+    expect(result.patch).not.toHaveProperty('retention_offer_cycles');
+  });
+
+  it('exposes RETENTION_OFFER_FIELDS', () => {
+    expect(RETENTION_OFFER_FIELDS).toEqual(['retention_offer_percent', 'retention_offer_cycles']);
   });
 });

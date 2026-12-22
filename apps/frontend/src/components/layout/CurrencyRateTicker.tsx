@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { Coins, CircleDollarSign, Landmark } from "lucide-react";
+import { ORBIT_API_URL } from "@/lib/api";
 
 type CurrencyId = "usdc" | "xlm" | "eurc";
 
@@ -38,16 +39,22 @@ export function CurrencyRateTicker() {
   useEffect(() => {
     async function fetchRates() {
       try {
-        const response = await fetch("/api/currency-rates", { cache: "no-store" });
+        const response = await fetch(new URL("/api/rates", ORBIT_API_URL).toString(), { cache: "no-store" });
         if (response.ok) {
           const data = await response.json();
           const next = emptyRates();
-          // Accept either an array of { id, change24h, change24hPercent } or a map keyed by id.
-          const entries: Array<[string, CurrencyRate]> = Array.isArray(data?.rates)
-            ? data.rates.map((r: CurrencyRate & { id: string }) => [r.id, r])
-            : Object.entries(data?.rates ?? {});
-          for (const [id, rate] of entries) {
-            if (id === "usdc" || id === "xlm" || id === "eurc") next[id] = rate;
+          const raw = data?.rates;
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+            for (const id of Object.keys(next) as CurrencyId[]) {
+              const entry = (raw as Record<string, { change_percent_24h?: number; usd?: number }>)[id];
+              if (entry && typeof entry.change_percent_24h === "number") {
+                next[id] = { change24h: entry.change_percent_24h, change24hPercent: entry.change_percent_24h };
+              }
+            }
+          } else if (Array.isArray(raw)) {
+            for (const r of raw as Array<CurrencyRate & { id: string }>) {
+              if (r.id === "usdc" || r.id === "xlm" || r.id === "eurc") next[r.id] = r;
+            }
           }
           setRates(toRateItems(next));
         }

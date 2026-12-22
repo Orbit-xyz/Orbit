@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Papa from "papaparse";
 import { ORBIT_API_URL, merchantRequestHeaders } from "@/lib/api";
+import { STELLAR_NETWORK } from "@/lib/stellar-network";
 import { explorerTransactionUrl, ledgerFinancialCsv, type LedgerSettlementRow, type SettledPayment } from "@/lib/financial-exports";
 
 interface Invoice {
@@ -109,7 +110,7 @@ export function SettledExportsPanel({ isOpen }: Props) {
               <td className="p-2">{invoice.settled_at ? new Date(invoice.settled_at).toLocaleString() : "—"}</td>
               <td className="p-2">{invoice.ledger_sequence ?? "—"}</td>
               <td className="p-2">{/^[a-f0-9]{64}$/i.test(invoice.transaction_hash ?? "") ? (
-                <a href={explorerTransactionUrl({ txHash: invoice.transaction_hash, network: (process.env.NEXT_PUBLIC_STELLAR_NETWORK || "TESTNET").toUpperCase() === "PUBLIC" ? "public" : "testnet" })} target="_blank" rel="noopener noreferrer" className="underline">Stellar Expert</a>
+                <a href={explorerTransactionUrl({ txHash: invoice.transaction_hash, network: STELLAR_NETWORK === "PUBLIC" ? "public" : "testnet" })} target="_blank" rel="noopener noreferrer" className="underline">Stellar Expert</a>
               ) : "—"}</td>
               <td className="p-2"><button type="button" disabled={invoice.status !== "ready"} className="underline disabled:text-neutral-400" onClick={() => downloadInvoice(invoice)}>{invoice.status === "ready" ? "Download PDF" : invoice.status}</button></td>
             </tr>

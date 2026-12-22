@@ -269,9 +269,18 @@
       "errors": {
         "nameRequired": "Introduce un nombre.",
         "walletInvalid": "Introduce una clave pública Stellar válida (empieza con G, 56 caracteres).",
-        "walletDuplicate": "Esta billetera ya forma parte del equipo."
-      }
-    }
+        "walletDuplicate": "Esta billetera ya forma parte del equipo.",
+        "server": "No se pudo enviar la invitación: {message}"
+      },
+      "submitting": "Enviando…"
+    },
+    "loading": "Cargando miembros del equipo…",
+    "loadFailed": "No se pudo cargar el equipo: {message}",
+    "retry": "Reintentar",
+    "changeRole": "Cambiar rol",
+    "roleChangeFailed": "No se pudo cambiar el rol: {message}",
+    "removeFailed": "No se pudo eliminar al miembro: {message}",
+    "demoNotice": "Modo demo: este equipo solo se guarda en este navegador."
   },
   "Checkout": {
     "loading": "Cargando pago seguro…",
@@ -334,5 +343,19 @@
       "cooldown": "Ya se envió un recordatorio en las últimas 24 horas.",
       "dismiss": "Cerrar"
     }
+  },
+  "RetentionView": {
+    "title": "Retención de cohortes",
+    "subtitle": "Retención de fin de mes basada en el historial inmutable del ciclo de vida del suscriptor. El estado actual nunca se proyecta hacia atrás.",
+    "planIdLabel": "ID del plan",
+    "allPlansPlaceholder": "Todos los planes",
+    "acquiredAfterLabel": "Adquirido después de",
+    "acquiredBeforeLabel": "Adquirido antes de",
+    "loadingHistory": "Cargando historial…",
+    "cohortColumn": "Cohorte",
+    "acquiredColumn": "Adquiridos",
+    "noCohorts": "Ninguna cohorte coincide con estos filtros.",
+    "drilldownTitle": "Detalle de bajas",
+    "noChurnedWallets": "No hay carteras con baja en esta celda."
   }
 }

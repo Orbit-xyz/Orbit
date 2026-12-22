@@ -13,15 +13,22 @@ import {
 
 describe('Storage Health, Replication Monitor & Snapshot Verification', () => {
     let tempDir;
+    let originalMetricsToken;
 
     beforeEach(() => {
         tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-storage-test-'));
         delete app.locals.mockReplicationLagQuery;
         delete app.locals.snapshotVerificationOptions;
+        delete app.locals.storageHealthCache;
+        originalMetricsToken = process.env.METRICS_TOKEN;
+        process.env.METRICS_TOKEN = 'storage-health-test-token';
     });
 
     afterEach(() => {
         fs.rmSync(tempDir, { recursive: true, force: true });
+        delete app.locals.storageHealthCache;
+        if (originalMetricsToken === undefined) delete process.env.METRICS_TOKEN;
+        else process.env.METRICS_TOKEN = originalMetricsToken;
     });
 
     describe('Replication Monitor (checkReplicationLag)', () => {
@@ -140,7 +147,7 @@ describe('Storage Health, Replication Monitor & Snapshot Verification', () => {
             app.locals.mockReplicationLagQuery = async () => 2.4;
             app.locals.snapshotVerificationOptions = { snapshotPath: snapshotFile };
 
-            const response = await request(app).get('/api/health/storage');
+            const response = await request(app).get('/api/health/storage').set('Authorization', 'Bearer storage-health-test-token');
 
             expect(response.status).toBe(200);
             expect(response.body.status).toBe('healthy');
@@ -156,7 +163,7 @@ describe('Storage Health, Replication Monitor & Snapshot Verification', () => {
         it('returns HTTP 503 if replication lag is critical (> 60 seconds)', async () => {
             app.locals.mockReplicationLagQuery = async () => 85.0; // 85s lag
 
-            const response = await request(app).get('/api/health/storage');
+            const response = await request(app).get('/api/health/storage').set('Authorization', 'Bearer storage-health-test-token');
 
             expect(response.status).toBe(503);
             expect(response.body.status).toBe('critical');
@@ -176,12 +183,54 @@ describe('Storage Health, Replication Monitor & Snapshot Verification', () => {
             };
 
             try {
-                const response = await request(app).get('/api/health/storage');
+                const response = await request(app).get('/api/health/storage').set('Authorization', 'Bearer storage-health-test-token');
                 expect(response.status).toBe(503);
                 expect(response.body.database.exhausted).toBe(true);
             } finally {
                 app.locals.reportPool = originalPool;
             }
+        });
+
+        it('requires the metrics token and does not expose internal fields or storage CORS', async () => {
+            const missingToken = await request(app).get('/health/storage').set('Origin', 'https://attacker.example');
+            expect(missingToken.status).toBe(401);
+            expect(missingToken.body.database).toBeUndefined();
+            expect(missingToken.headers['access-control-allow-origin']).toBeUndefined();
+
+            const snapshotFile = path.join(tempDir, 'private-backup.sql');
+            fs.writeFileSync(snapshotFile, 'DUMP');
+            app.locals.snapshotVerificationOptions = { snapshotPath: snapshotFile };
+            const authorized = await request(app)
+                .get('/health/storage')
+                .set('Authorization', 'Bearer storage-health-test-token');
+            expect(authorized.status).toBe(200);
+            expect(JSON.stringify(authorized.body)).not.toContain(tempDir);
+            expect(authorized.body.backup.file).toBeUndefined();
+
+            const publicLive = await request(app).get('/health/live').set('Origin', 'https://attacker.example');
+            expect(publicLive.headers['access-control-allow-origin']).toBe('*');
+        });
+
+        it('caches the full report briefly to avoid repeated database checks', async () => {
+            const lagCheck = vi.fn(async () => 2.4);
+            app.locals.mockReplicationLagQuery = lagCheck;
+            const auth = { Authorization: 'Bearer storage-health-test-token' };
+            await request(app).get('/api/health/storage').set(auth);
+            await request(app).get('/api/health/storage').set(auth);
+            expect(lagCheck).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not return raw errors from failed replica or snapshot checks', async () => {
+            const report = await getStorageHealthReport({
+                lagQueryFn: async () => { throw new Error('private database hostname'); },
+                snapshotOptions: {
+                    snapshotPath: path.join(tempDir, 'private-snapshot.sql'),
+                },
+            });
+            const serialized = JSON.stringify(report.payload);
+            expect(serialized).not.toContain('private database hostname');
+            expect(serialized).not.toContain(tempDir);
+            expect(report.payload.replication.error).toBe('Replication check unavailable');
         });
     });
 });

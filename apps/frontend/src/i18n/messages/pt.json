@@ -269,9 +269,18 @@
       "errors": {
         "nameRequired": "Informe um nome.",
         "walletInvalid": "Informe uma chave pública Stellar válida (começa com G, 56 caracteres).",
-        "walletDuplicate": "Esta carteira já faz parte da equipe."
-      }
-    }
+        "walletDuplicate": "Esta carteira já faz parte da equipe.",
+        "server": "Não foi possível enviar o convite: {message}"
+      },
+      "submitting": "Enviando…"
+    },
+    "loading": "Carregando membros da equipe…",
+    "loadFailed": "Não foi possível carregar a equipe: {message}",
+    "retry": "Tentar novamente",
+    "changeRole": "Alterar função",
+    "roleChangeFailed": "Não foi possível alterar a função: {message}",
+    "removeFailed": "Não foi possível remover o membro: {message}",
+    "demoNotice": "Modo demo: esta equipe fica salva apenas neste navegador."
   },
   "Checkout": {
     "loading": "Carregando checkout seguro…",
@@ -334,5 +343,19 @@
       "cooldown": "Um lembrete já foi enviado nas últimas 24 horas.",
       "dismiss": "Fechar"
     }
+  },
+  "RetentionView": {
+    "title": "Retenção de coortes",
+    "subtitle": "Retenção de fim de mês com base no histórico imutável do ciclo de vida do assinante. O status atual nunca é projetado retroativamente.",
+    "planIdLabel": "ID do plano",
+    "allPlansPlaceholder": "Todos os planos",
+    "acquiredAfterLabel": "Adquirido após",
+    "acquiredBeforeLabel": "Adquirido antes",
+    "loadingHistory": "Carregando histórico…",
+    "cohortColumn": "Coorte",
+    "acquiredColumn": "Adquiridos",
+    "noCohorts": "Nenhuma coorte corresponde a estes filtros.",
+    "drilldownTitle": "Detalhamento de churn",
+    "noChurnedWallets": "Nenhuma carteira cancelada nesta célula."
   }
 }

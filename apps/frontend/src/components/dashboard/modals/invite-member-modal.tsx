@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { X, UserPlus } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { INVITABLE_ROLES, InviteError, TeamRole, useTeam } from "@/lib/team-context";
+import { InviteError, TeamRole, assignableRoles, useTeam } from "@/lib/team-context";
 
 interface InviteMemberModalProps {
   isOpen: boolean;
@@ -13,11 +13,14 @@ interface InviteMemberModalProps {
 export function InviteMemberModal({ isOpen, onClose }: InviteMemberModalProps) {
   const t = useTranslations("Team");
   const tCommon = useTranslations("Common");
-  const { inviteMember } = useTeam();
+  const { inviteMember, role: actorRole } = useTeam();
+  const roleOptions = assignableRoles(actorRole);
   const [name, setName] = useState("");
   const [wallet, setWallet] = useState("");
   const [role, setRole] = useState<TeamRole>("viewer");
   const [error, setError] = useState<InviteError | null>(null);
+  const [serverMessage, setServerMessage] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   if (!isOpen) return null;
 
@@ -26,16 +29,21 @@ export function InviteMemberModal({ isOpen, onClose }: InviteMemberModalProps) {
     setWallet("");
     setRole("viewer");
     setError(null);
+    setServerMessage("");
     onClose();
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const result = inviteMember({ name, walletAddress: wallet, role });
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    const result = await inviteMember({ name, walletAddress: wallet, role });
+    setIsSubmitting(false);
     if (result.ok) {
       resetAndClose();
     } else {
       setError(result.error);
+      setServerMessage(result.message ?? "");
     }
   };
 
@@ -109,7 +117,7 @@ export function InviteMemberModal({ isOpen, onClose }: InviteMemberModalProps) {
               onChange={(e) => setRole(e.target.value as TeamRole)}
               className="w-full rounded-lg border border-black/10 px-3.5 py-2.5 text-xs text-black bg-white focus:outline-hidden focus:ring-1 focus:ring-black focus:border-black"
             >
-              {INVITABLE_ROLES.map((r) => (
+              {roleOptions.map((r) => (
                 <option key={r} value={r}>
                   {t(`roles.${r}`)}
                 </option>
@@ -120,7 +128,7 @@ export function InviteMemberModal({ isOpen, onClose }: InviteMemberModalProps) {
 
           {error && (
             <p role="alert" className="text-xs text-red-600">
-              {t(`modal.errors.${error}`)}
+              {error === "server" ? t("modal.errors.server", { message: serverMessage }) : t(`modal.errors.${error}`)}
             </p>
           )}
 
@@ -128,8 +136,8 @@ export function InviteMemberModal({ isOpen, onClose }: InviteMemberModalProps) {
             <button type="button" onClick={resetAndClose} className="button button-secondary text-xs h-9 px-4">
               {tCommon("cancel")}
             </button>
-            <button type="submit" className="button button-primary text-xs h-9 px-4">
-              {t("modal.submit")}
+            <button type="submit" disabled={isSubmitting} className="button button-primary text-xs h-9 px-4 disabled:opacity-50">
+              {isSubmitting ? t("modal.submitting") : t("modal.submit")}
             </button>
           </div>
         </form>

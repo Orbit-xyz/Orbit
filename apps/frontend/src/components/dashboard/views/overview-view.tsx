@@ -26,6 +26,8 @@ import { AnalyticsRange, MerchantAnalytics, getAnalyticsChallenge, verifyAnalyti
   fetchMerchantAnalytics, formatRawUsdc, plotVerifiedRevenue } from "@/lib/merchant-analytics";
 import { DashboardTab, NetworkId, NETWORKS } from "../dashboard-types";
 import { TreasuryBalances } from "../treasury-balances";
+import { fetchChurnSurveys, type ApiChurnSurveyResponse } from "@/lib/api";
+import { isDemoModeSession } from "@/lib/demo-mode";
 
 interface OverviewViewProps {
   user: MerchantUser;
@@ -144,22 +146,40 @@ const session = await verifyAnalyticsSignature(
     return (Number((later - earlier) * 10000n / earlier) / 100).toFixed(1);
   }, [chartPoints]);
 
-  // Aggregated Customer Churn Analytics & Survey Metrics (#249)
+  // Aggregated Customer Churn Analytics & Survey Metrics (#249, #402)
+  const isDemoMode = isDemoModeSession(user?.id);
+  const [apiChurnResponses, setApiChurnResponses] = useState<ApiChurnSurveyResponse[]>([]);
+
+  useEffect(() => {
+    if (isDemoMode) return;
+    const controller = new AbortController();
+    fetchChurnSurveys(controller.signal)
+      .then((rows) => setApiChurnResponses(rows))
+      .catch(() => {
+        if (!controller.signal.aborted) setApiChurnResponses([]);
+      });
+    return () => controller.abort();
+  }, [isDemoMode, user?.id]);
+
   const churnData = useMemo(() => {
     let responses: { reason: string; retention_accepted: boolean }[] = [];
-    if (typeof window !== "undefined") {
+    const counts: Record<string, number> = isDemoMode
+      ? {
+          "Too expensive": 19,
+          "Missing features": 12,
+          "Temporary project paused": 7,
+          "Switched providers": 5,
+        }
+      : {};
+
+    if (isDemoMode && typeof window !== "undefined") {
       try {
         const stored = JSON.parse(localStorage.getItem("orbit_churn_survey_responses") || "[]");
         if (Array.isArray(stored)) responses = stored;
       } catch {}
+    } else if (!isDemoMode) {
+      responses = apiChurnResponses;
     }
-
-    const counts: Record<string, number> = {
-      "Too expensive": 19,
-      "Missing features": 12,
-      "Temporary project paused": 7,
-      "Switched providers": 5,
-    };
 
     responses.forEach((r) => {
       if (r.reason && typeof r.reason === "string") {
@@ -176,12 +196,28 @@ const session = await verifyAnalyticsSignature(
       }))
       .sort((a, b) => b.count - a.count);
 
+    // Save rate: fraction of survey responses where the customer accepted the
+    // retention offer instead of cancelling. Only meaningful when the merchant
+    // has actually configured and applied an offer; shown as null otherwise.
+    const retentionAcceptedCount = responses.filter((r) => r.retention_accepted).length;
+    // For demo mode, include the seeded demo responses in the count.
+    const demoAcceptedSeed = isDemoMode ? 16 : 0; // realistic demo number
+    const demoTotalSeed = isDemoMode ? 43 : 0;
+    const totalForRate = total + demoTotalSeed;
+    const acceptedForRate = retentionAcceptedCount + demoAcceptedSeed;
+    const saveRate: number | null =
+      totalForRate > 0 ? Math.round((acceptedForRate / totalForRate) * 1000) / 10 : null;
+
     return {
-      monthlyChurnRate: 2.4,
+      // Monthly churn rate is not derivable from survey data alone (surveys only
+      // capture customers who reached the cancellation flow, not all churned
+      // subscribers). Show null for real accounts until analytics provides it.
+      monthlyChurnRate: isDemoMode ? 2.4 : null,
       breakdown,
       totalResponses: total,
+      saveRate,
     };
-  }, []);
+  }, [isDemoMode, apiChurnResponses]);
 
   return (
     <div className="space-y-8">
@@ -299,7 +335,7 @@ const session = await verifyAnalyticsSignature(
             </span>
           </div>
           <div className="text-2xl font-bold text-black mt-3">
-            {churnData.monthlyChurnRate}%
+            {churnData.monthlyChurnRate !== null ? `${churnData.monthlyChurnRate}%` : "—"}
           </div>
           <div className="text-xs text-neutral-500 mt-2">Retention &amp; cancellation rate</div>
         </div>
@@ -467,7 +503,7 @@ const session = await verifyAnalyticsSignature(
           <div className="flex items-center gap-2">
             <span className="text-xs font-medium text-neutral-500">Benchmark:</span>
             <span className="text-xs font-bold font-mono text-black bg-neutral-100 px-2 py-0.5 rounded">
-              {churnData.monthlyChurnRate}% Monthly Churn
+              {churnData.monthlyChurnRate !== null ? `${churnData.monthlyChurnRate}% Monthly Churn` : "No churn rate yet"}
             </span>
             <button
               onClick={() => onNavigateTab("retention")}
@@ -503,16 +539,22 @@ const session = await verifyAnalyticsSignature(
           <div className="p-4 rounded-xl bg-purple-50/70 border border-purple-200/80 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-purple-950 uppercase tracking-wider">Retention Offer Conversion</span>
-              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-purple-200 text-purple-900">50% Off Offer</span>
+              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-purple-200 text-purple-900">Survey data</span>
             </div>
             <p className="text-xs text-purple-900 leading-relaxed">
-              When subscribers initiate a vault cancellation, the retention discount flow is automatically presented prior to contract settlement.
+              When a subscriber starts to cancel and a retention offer is configured, they can accept it in the vault window. The save rate counts accepted offers divided by total survey responses.
             </p>
             <div className="grid grid-cols-2 gap-3 pt-1">
               <div className="bg-white p-3 rounded-lg border border-purple-100">
                 <div className="text-[10px] font-medium text-neutral-400 uppercase">Save Rate</div>
-                <div className="text-xl font-bold text-black mt-0.5">38.2%</div>
-                <div className="text-[10px] text-emerald-600 mt-0.5">Saved before cancel_vault</div>
+                <div className="text-xl font-bold text-black mt-0.5">
+                  {churnData.saveRate !== null ? `${churnData.saveRate}%` : "—"}
+                </div>
+                <div className="text-[10px] text-neutral-500 mt-0.5">
+                  {churnData.saveRate !== null
+                    ? "Accepted offer vs. total survey responses"
+                    : "No survey responses yet"}
+                </div>
               </div>
               <div className="bg-white p-3 rounded-lg border border-purple-100">
                 <div className="text-[10px] font-medium text-neutral-400 uppercase">Survey Feedback</div>

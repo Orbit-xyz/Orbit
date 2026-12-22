@@ -69,6 +69,7 @@ function parseSqlMigration(source, file) {
     const up = sections.up.join('\n').trim();
     if (!up) throw new MigrationError(`${file} has no "-- migrate:up" section`);
     const down = sections.down.join('\n').trim();
+    if (!down) throw new MigrationError(`${file} has no "-- migrate:down" section`);
     return {
         transactional,
         up: (db) => execSql(db, up),

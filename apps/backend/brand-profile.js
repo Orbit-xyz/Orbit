@@ -16,6 +16,14 @@ const BRAND_FIELDS = Object.freeze([
   'accent_color',
 ]);
 
+// Retention offer config fields stored on the merchants row.
+// retention_offer_percent: integer 1–99, or null to disable the offer entirely.
+// retention_offer_cycles: integer 1–12, number of billing cycles the discount applies.
+const RETENTION_OFFER_FIELDS = Object.freeze([
+  'retention_offer_percent',
+  'retention_offer_cycles',
+]);
+
 const MAX_TAGLINE = 160;
 const MAX_URL = 2048;
 const MAX_EMAIL = 254;
@@ -92,7 +100,37 @@ function validateBrandPatch(body) {
     }
   }
 
+  // Retention offer config: integer or null, validated separately because they
+  // are not strings like the brand fields above.
+  if (Object.prototype.hasOwnProperty.call(body, 'retention_offer_percent')) {
+    const v = body.retention_offer_percent;
+    if (v === null || v === undefined) {
+      patch.retention_offer_percent = null;
+    } else {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1 || n > 99) {
+        errors.retention_offer_percent = 'must be an integer between 1 and 99, or null to disable';
+      } else {
+        patch.retention_offer_percent = n;
+      }
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(body, 'retention_offer_cycles')) {
+    const v = body.retention_offer_cycles;
+    if (v === null || v === undefined) {
+      patch.retention_offer_cycles = null;
+    } else {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1 || n > 12) {
+        errors.retention_offer_cycles = 'must be an integer between 1 and 12, or null to disable';
+      } else {
+        patch.retention_offer_cycles = n;
+      }
+    }
+  }
+
   return Object.keys(errors).length ? { ok: false, errors } : { ok: true, patch };
 }
 
-module.exports = { BRAND_FIELDS, validateBrandPatch };
+module.exports = { BRAND_FIELDS, RETENTION_OFFER_FIELDS, validateBrandPatch };

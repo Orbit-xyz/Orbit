@@ -62,4 +62,10 @@ describe('verified on-chain report amount (#76)', () => {
     })).toBeNull();
     expect(amountOf(makeEvent({ ...f, amount: -1n }), f)).toBeNull();
   });
+
+  it('uses the discounted transferred amount, not full plan price (#482)', () => {
+    const f = fixture();
+    // Simulates a 20% discount: 80 USDC transferred (8_000_000 stroops with 5dp? example uses 7dp style like others)
+    expect(amountOf(makeEvent({ ...f, amount: 80000000n }), f)).toBe('80000000');
+  });
 });

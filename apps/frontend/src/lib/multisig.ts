@@ -1,9 +1,9 @@
 import { Account, BASE_FEE, Memo, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { MultisigProposal, MultisigSigner } from "@/components/dashboard/dashboard-types";
 import { hashString } from "@/lib/utils";
+import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/stellar-network";
 
-export const ORBIT_NETWORK_PASSPHRASE =
-  process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || "Test SDF Network ; September 2015";
+export const ORBIT_NETWORK_PASSPHRASE = STELLAR_NETWORK_PASSPHRASE;
 
 /**
  * Demo proposals used to bootstrap the coordination room. Real deployments
@@ -132,6 +132,10 @@ export function avatarClass(walletAddress: string): string {
   return AVATAR_PALETTE[hashString(walletAddress) % AVATAR_PALETTE.length];
 }
 
+export function getInitialMultisigProposals(isDemo: boolean): MultisigProposal[] {
+  return isDemo ? SEED_PROPOSALS : [];
+}
+
 export function initials(name: string): string {
   return name
     .split(/\s+/)
@@ -146,7 +150,9 @@ export function approvedSigners(proposal: MultisigProposal): MultisigSigner[] {
 }
 
 export function isThresholdMet(proposal: MultisigProposal): boolean {
-  return approvedSigners(proposal).length >= proposal.threshold;
+  const signers = approvedSigners(proposal);
+  const hasWeights = proposal.signers.some((signer) => signer.weight !== undefined);
+  return signers.reduce((sum, signer) => sum + (hasWeights ? signer.weight || 0 : 1), 0) >= proposal.threshold;
 }
 
 export function isExpired(proposal: MultisigProposal): boolean {
@@ -194,6 +200,7 @@ export function buildProposalEnvelope(
 
 export function proposalStateLabel(proposal: MultisigProposal): string {
   if (proposal.state === "broadcast") return "Broadcast on-chain";
+  if (proposal.state === "pending") return "Pending on-chain confirmation";
   if (proposal.state === "rejected") return "Rejected";
   if (isExpired(proposal) && proposal.state !== "ready") return "Expired";
   if (isThresholdMet(proposal)) return "Ready to broadcast";

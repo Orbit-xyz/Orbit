@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   X,
   ExternalLink,
@@ -22,10 +22,11 @@ import {
 import { SubscriberRecord, PaymentTimelineEvent } from "../dashboard-types";
 import {
   fetchSubscriptionTimeline,
-  cancelSubscription,
-  refundSubscription,
   generateRecoveryLink,
 } from "@/lib/api";
+import { cancelSubscriptionOnChain } from "@/lib/merchant-cancellation";
+import { refundSubscriptionOnChain, unitsToUsdc } from "@/lib/merchant-refund";
+import { isDemoModeSession } from "@/lib/demo-mode";
 
 interface CustomerDetailDrawerProps {
   isOpen: boolean;
@@ -46,6 +47,8 @@ export function CustomerDetailDrawer({
 }: CustomerDetailDrawerProps) {
   const [timeline, setTimeline] = useState<PaymentTimelineEvent[]>([]);
   const [isLoadingTimeline, setIsLoadingTimeline] = useState(false);
+  const [timelineError, setTimelineError] = useState("");
+  const timelineRequest = useRef(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Action states
@@ -64,12 +67,23 @@ export function CustomerDetailDrawer({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const loadTimeline = useCallback(async (subId: string) => {
+    const requestId = ++timelineRequest.current;
+    const controller = new AbortController();
     setIsLoadingTimeline(true);
+    setTimelineError("");
+    setTimeline([]);
     try {
-      const res = await fetchSubscriptionTimeline(subId);
+      const res = await fetchSubscriptionTimeline(subId, controller.signal);
+      if (requestId !== timelineRequest.current) return;
       setTimeline(res.timeline || []);
-    } catch {
-      // Fallback timeline mock if running in demo mode or local mock
+    } catch (reason) {
+      if (requestId !== timelineRequest.current || (reason instanceof Error && reason.name === "AbortError")) return;
+      if (!isDemoModeSession()) {
+        setTimeline([]);
+        setTimelineError(reason instanceof Error ? reason.message : "Could not load payment history");
+        return;
+      }
+      // Demo mode may use the sample timeline; production errors never do.
       const mockEvents: PaymentTimelineEvent[] = [
         {
           id: `evt-1-${subId}`,
@@ -112,7 +126,7 @@ export function CustomerDetailDrawer({
 
       setTimeline(mockEvents);
     } finally {
-      setIsLoadingTimeline(false);
+      if (requestId === timelineRequest.current) setIsLoadingTimeline(false);
     }
   }, [subscriber?.amount, subscriber?.joinedDate, subscriber?.planName, subscriber?.status]);
 
@@ -123,9 +137,13 @@ export function CustomerDetailDrawer({
       setShowCancelConfirm(false);
       setActionSuccess(null);
       setActionError(null);
+      setTimelineError("");
       setRecoveryLink(subscriber.recoveryLink || null);
       loadTimeline(subscriber.id);
     }
+    return () => {
+      timelineRequest.current += 1;
+    };
   }, [isOpen, subscriber, loadTimeline]);
 
   if (!isOpen || !subscriber) return null;
@@ -143,26 +161,38 @@ export function CustomerDetailDrawer({
     setActionSuccess(null);
 
     try {
-      const parsedAmount = parseFloat(refundAmount);
-      await refundSubscription(subscriber.id, isNaN(parsedAmount) ? undefined : parsedAmount, refundReason || "Merchant initiated refund");
-      setActionSuccess(`Refund of ${parsedAmount || subscriber.amount} USDC processed successfully.`);
+      const reason = refundReason || "Merchant initiated refund";
+      const result = await refundSubscriptionOnChain(
+        subscriber.id,
+        refundAmount,
+        reason,
+        (message) => setActionSuccess(message),
+      );
+      const refunded = unitsToUsdc(result.amountUnits);
       setShowRefundForm(false);
+      if (result.state === "pending") {
+        // Nothing is reported as refunded until the transaction is confirmed
+        setActionSuccess(`Refund of ${refunded} USDC submitted. It is waiting for on-chain confirmation.`);
+        return;
+      }
+      setActionSuccess(`Refund of ${refunded} USDC confirmed on-chain.`);
       setTimeline((prev) => [
         {
-          id: `refund-${Date.now()}`,
+          id: `refund-${result.txHash || Date.now()}`,
           type: "refund",
-          title: "Prorated Refund Issued",
-          description: `Refund credited back to subscriber (${refundReason || "Merchant initiated"}).`,
-          amount: isNaN(parsedAmount) ? subscriber.amount : parsedAmount,
+          title: "Refund Confirmed On-Chain",
+          description: `Refund credited back to subscriber (${reason}).`,
+          amount: refunded,
           timestamp: new Date().toISOString(),
           status: "info",
+          txHash: result.txHash || undefined,
         },
         ...prev,
       ]);
       if (onSubscriberUpdated) {
         onSubscriberUpdated({
           ...subscriber,
-          totalSettled: Math.max(0, subscriber.totalSettled - (isNaN(parsedAmount) ? subscriber.amount : parsedAmount)),
+          totalSettled: Math.max(0, subscriber.totalSettled - refunded),
         });
       }
     } catch (err: unknown) {
@@ -178,9 +208,21 @@ export function CustomerDetailDrawer({
     setActionSuccess(null);
 
     try {
-      await cancelSubscription(subscriber.id, cancelReason || "Merchant cancelled");
-      setActionSuccess("Subscription successfully cancelled and vault allowance revoked.");
+      const result = await cancelSubscriptionOnChain(
+        subscriber.id,
+        cancelReason || "Merchant cancelled",
+        (message) => setActionSuccess(message),
+      );
       setShowCancelConfirm(false);
+      if (result.state === "pending") {
+        // Pulls are stopped; the reconciler or a later submit finishes the cancellation
+        setActionSuccess("Vault cancellation submitted. It is still waiting for on-chain confirmation; pulls are stopped.");
+        onSubscriberUpdated?.({ ...subscriber, status: "paused", nextPullDate: "Closing vault" });
+        return;
+      }
+      setActionSuccess(result.vaultClosed
+        ? "Subscription cancelled and the customer's vault closed on-chain."
+        : "Subscription cancelled. The vault stays open for the customer's other plans with you.");
       setTimeline((prev) => [
         {
           id: `cancel-${Date.now()}`,
@@ -437,7 +479,7 @@ export function CustomerDetailDrawer({
                 className="button button-secondary text-xs h-8 px-3 flex items-center gap-1.5"
               >
                 <DollarSign size={12} />
-                <span>Issue Prorated Refund</span>
+                <span>Issue Refund</span>
               </button>
 
               {/* Cancel Subscription Trigger */}
@@ -465,7 +507,8 @@ export function CustomerDetailDrawer({
                     </label>
                     <input
                       type="number"
-                      step="0.01"
+                      step="0.0000001"
+                      min="0.0000001"
                       required
                       value={refundAmount}
                       onChange={(e) => setRefundAmount(e.target.value)}
@@ -498,7 +541,7 @@ export function CustomerDetailDrawer({
                     disabled={isProcessingRefund}
                     className="button button-primary text-xs h-7 px-3"
                   >
-                    {isProcessingRefund ? "Processing..." : "Confirm & Send Refund"}
+                    {isProcessingRefund ? "Waiting for wallet..." : "Sign & Send Refund"}
                   </button>
                 </div>
               </form>
@@ -563,6 +606,13 @@ export function CustomerDetailDrawer({
               <div className="py-12 flex flex-col items-center justify-center text-center">
                 <RotateCw size={18} className="animate-spin text-neutral-400 mb-2" />
                 <span className="text-xs text-neutral-500">Loading audit history...</span>
+              </div>
+            ) : timelineError ? (
+              <div role="alert" className="p-5 text-center rounded-xl border border-red-200 bg-red-50 text-red-800 text-xs space-y-3">
+                <p>{timelineError}</p>
+                <button onClick={() => loadTimeline(subscriber.id)} className="button button-secondary text-xs h-8 px-3 inline-flex items-center gap-1.5">
+                  <RefreshCw size={11} /> Retry
+                </button>
               </div>
             ) : timeline.length > 0 ? (
               <div className="relative pl-6 space-y-6 before:absolute before:left-2.5 before:top-2 before:bottom-2 before:w-0.5 before:bg-black/10">

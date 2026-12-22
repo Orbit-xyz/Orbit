@@ -8,12 +8,19 @@ ReactDOM.createRoot(document.getElementById('root')).render(
   </React.StrictMode>,
 )
 
-// Registers the background-sync worker (#179) that keeps polling a submitted transaction
-// even if the tab is backgrounded while the user is away in a mobile wallet app (#220).
+// Remove the retired background-sync worker (#502) and its cache from browsers that
+// installed it. Only our own /sw.js registration is touched.
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch((error) => {
-      console.warn('Service worker registration failed:', error);
-    });
-  });
+  const retired = new URL('/sw.js', window.location.origin).href;
+  navigator.serviceWorker.getRegistrations()
+    .then((registrations) => Promise.all(registrations
+      .filter((registration) => [registration.active, registration.waiting, registration.installing]
+        .some((worker) => worker?.scriptURL === retired))
+      .map((registration) => registration.unregister())))
+    .catch(() => {});
+  try {
+    indexedDB.deleteDatabase('orbit_checkout_cache');
+  } catch {
+    // ignore
+  }
 }

@@ -119,11 +119,13 @@ export interface WebhookDeliveryLog {
   event_type: string;
   payload: Record<string, unknown>;
   request_headers?: Record<string, string>;
-  response_status?: number;
+  response_status?: number | null;
+  request_body?: string;
+  response_headers?: Record<string, string>;
   latency_ms?: number;
   response_body?: string;
   attempt_count: number;
-  status: "success" | "failed";
+  status: "success" | "failed" | "retrying" | "dead_lettered" | "pending";
   created_at: string;
   webhooks?: {
     url: string;
@@ -159,6 +161,7 @@ export interface ApiKeyRecord {
   id: string;
   name: string;
   keyPrefix: string;
+  /** Set only for the one response immediately after key creation. */
   fullKeyPreview: string;
   environment: "test" | "live";
   lastUsed: string;
@@ -174,6 +177,7 @@ export type MultisigSignatureState = "approved" | "pending" | "rejected";
 export type MultisigProposalState =
   | "collecting"
   | "ready"
+  | "pending"
   | "broadcast"
   | "rejected"
   | "expired";
@@ -184,6 +188,7 @@ export interface MultisigSigner {
   id: string;
   name: string;
   walletAddress: string;
+  weight?: number;
   state: MultisigSignatureState;
   signedAt?: string;
   signedXdr?: string;
@@ -202,13 +207,14 @@ export interface MultisigProposal {
   createdAt: string;
   expiresAt: string;
   txHash?: string;
+  envelopeXdr?: string;
 }
 
 /* ------------------------------------------------------------------ *
  * Custom domain & SSL mapping (#145)
  * ------------------------------------------------------------------ */
 
-export type DomainSslState = "active" | "pending_dns" | "issuing" | "error";
+export type DomainSslState = "active" | "verified" | "pending_dns" | "issuing" | "error";
 
 export interface VanitySlug {
   id: string;
@@ -237,10 +243,11 @@ export interface CustomDomain {
  * Gift links & pre-paid passes (#146)
  * ------------------------------------------------------------------ */
 
-export type GiftClaimState = "unclaimed" | "claimed" | "expired";
+export type GiftClaimState = "unclaimed" | "claimed" | "expired" | "revoked";
 
 export interface GiftPass {
   id: string;
+  batchId?: string;
   code: string;
   claimUrl: string;
   planId: string;
