@@ -208,11 +208,26 @@ A phone has no browser extensions, so Freighter and xBull cannot connect there -
 - **"Open in LOBSTR app" / "Open in Hana app"** attempt each wallet's own URL scheme (`lobstr://`, `hanawallet://`) directly. Neither scheme is documented or guaranteed, so this is a best-effort deep link: if the app doesn't intercept it within ~1.5s (detected via the page staying in the foreground), the widget shows an install link and suggests WalletConnect instead - it never fails silently.
 - **Albedo** already works in any mobile browser as-is (it signs via a hosted redirect, not an extension), so it stays in the wallet list unchanged.
 
-**Return & state recovery:** before attempting a LOBSTR/Hana deep link, the widget persists `{ walletId, startedAt }` to `localStorage` under `orbit:mobile-connect-pending`. When the tab regains focus (`visibilitychange`) it retries connecting; if iOS reclaimed the tab and reloaded the page instead, the same key restores a "Waiting for LOBSTR…" banner on mount so the user isn't dropped back to a blank connect screen. The key expires after 10 minutes and is cleared on a successful connect, a cancel, or disconnect. This reuses the same recovery pattern as the existing `orbit:pending-transaction` submitted-transaction recovery below.
+**Return & state recovery:** before attempting a LOBSTR/Hana deep link, the widget persists `{ walletId, startedAt }` to `localStorage` under `orbit:mobile-connect-pending`. When the tab regains focus (`visibilitychange`) it retries connecting; if iOS reclaimed the tab and reloaded the page instead, the same key restores a "Waiting for LOBSTR…" banner on mount so the user isn't dropped back to a blank connect screen. The key expires after 10 minutes and is cleared on a successful connect, a cancel, or disconnect. This reuses the same recovery pattern as the `orbit:pending-transaction` submitted-transaction recovery below.
 
 ## Progressive Web App
 
-`index.html` ships a `manifest.webmanifest`, themed icons and iOS PWA meta tags, and `src/main.jsx` registers `public/sw.js`. A standalone-hosted checkout page (for example the handover target page above) can be added to the home screen and keeps polling a submitted transaction via the service worker's background sync even if the tab is backgrounded while the user is away in a wallet app.
+`index.html` ships a `manifest.webmanifest`, themed icons and iOS PWA meta tags, so a standalone-hosted checkout page (for example the handover target page above) can be added to the home screen. There is no service worker: the background-sync worker that used to ship as `public/sw.js` was never wired to the checkout and only knew testnet (#502). `public/sw.js` now only removes itself and its IndexedDB cache from browsers that installed it, and `src/main.jsx` unregisters it on load.
+
+## Submitted-transaction recovery (#265, #502)
+
+The checkout has one recovery system, `src/pendingSession.js`. When the wallet submits a transaction, the checkout saves `{ hash, stage, planId, rpcUrl, networkPassphrase, savedAt }` in `localStorage` under `orbit:pending-transaction`. After a reload, or on return from a mobile wallet app in a new tab, it waits for that hash again on the **saved** RPC and network, even if the page is now configured for another network, and links the explorer of that network.
+
+- A `FAILED` result clears the entry and shows the error.
+- Running out of time or an RPC error is not a failure. The checkout shows "Transaction Pending" with **Check Again** and keeps the entry. Before giving up, it checks the ledger once more, so a confirmed payment is never shown as failed or timed out.
+- Entries older than 24 hours are dropped, since RPC servers keep transaction history for about a day.
+- A confirmed vault found this way shows "Vault transaction confirmed" (`receipt.recovered`). The subscription record is made by the live flow: if the page was reloaded before it finished, the customer is asked to check with the merchant, and the backend reconciler reports the vault as `untracked_vault`.
+
+**Embedded checkouts.** Recovery depends on `localStorage` of the origin the widget runs on:
+
+- *Script or web component on your page* (`<orbit-checkout>`): the entry is stored on your origin and recovered on any page of it that renders the checkout.
+- *Iframe from another origin*: browsers partition third-party storage by top-level site (Safari, Firefox, Chrome), so recovery works when the customer reloads the same site, not if they come back through a different one. With storage blocked (some private modes, sandboxed iframes without `allow-same-origin`), the live flow still works but a reload loses the pending state. The hash is shown on screen, and stays visible in the customer's wallet history.
+- *Mobile handover*: the mobile page recovers its own transaction; the desktop page learns the result from the handover session, not from storage.
 
 ## Terms of Service / GDPR consent (#221)
 
@@ -257,3 +272,7 @@ Run `npm test` (unit tests) and `npm run build` for this package. Handover appro
 - The sandbox path makes no `fetch`, Horizon or Soroban RPC calls, and the balance and USDC readiness checks are skipped.
 
 Use `sandbox={import.meta.env.DEV}` to keep it out of production builds.
+
+## Build output (`dist/`)
+
+`dist/` is a build artifact and is **not committed** (it is listed in the root `.gitignore`). Run `npm run build` to produce `dist/orbit-checkout.js` (UMD and ES bundles). CI (`.github/workflows/widget.yml`) runs `npm ci`, `npm test` and `npm run build` on every push or pull request that touches this package, so a broken build fails the PR.

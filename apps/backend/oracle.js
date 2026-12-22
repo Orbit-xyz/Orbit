@@ -11,6 +11,8 @@
 // - exposes a background worker that refreshes the cache on a schedule
 // ---------------------------------------------------------------------------
 
+const { recordRateAge, recordStaleRate } = require('./health-metrics');
+
 const QUOTE_CURRENCY = 'USDC';
 const SUPPORTED_CURRENCIES = ['USD', 'EUR'];
 const SUPPORTED_PAIRS = SUPPORTED_CURRENCIES.map((currency) => `${currency}/${QUOTE_CURRENCY}`);
@@ -19,6 +21,10 @@ const USDC_DECIMALS = Number(process.env.STELLAR_USDC_DECIMALS) || 7;
 const SLIPPAGE_TOLERANCE_BPS = Number(process.env.ORACLE_SLIPPAGE_TOLERANCE_BPS) || 200;
 const DEFAULT_SYNC_INTERVAL_MS = Number(process.env.ORACLE_SYNC_INTERVAL_MS) || 5 * 60 * 1000;
 const RATE_FETCH_TIMEOUT_MS = Number(process.env.ORACLE_FETCH_TIMEOUT_MS) || 6000;
+// Oldest rate a fiat pull may be priced with: three missed syncs by default
+const MAX_RATE_AGE_SECONDS = Number(process.env.ORACLE_MAX_RATE_AGE_SECONDS) > 0
+    ? Number(process.env.ORACLE_MAX_RATE_AGE_SECONDS)
+    : 900;
 const RATE_SOURCE = 'coingecko';
 const COINGECKO_PRICE_URL =
     'https://api.coingecko.com/api/v3/simple/price?ids=usd-coin&vs_currencies=usd,eur';
@@ -140,16 +146,32 @@ async function readCachedRates(supabase) {
     return latest;
 }
 
+// Whole seconds since a rate was fetched, or null when the timestamp is unusable
+function rateAgeSeconds(fetchedAt, now = Date.now()) {
+    const time = fetchedAt ? Date.parse(fetchedAt) : NaN;
+    return Number.isFinite(time) ? Math.max(0, Math.floor((now - time) / 1000)) : null;
+}
+
 // Cache-first rate lookup; optionally falls back to a live feed sync when the
-// currency has never been cached (or the caller asks to refresh).
-async function getRate({ supabase, fetchImpl, currency, allowNetwork = true } = {}) {
+// currency has never been cached or, given maxAgeSeconds, the cached rate is too old.
+async function getRate({ supabase, fetchImpl, currency, allowNetwork = true, maxAgeSeconds = null } = {}) {
     const target = String(currency || '').toUpperCase();
     if (!SUPPORTED_CURRENCIES.includes(target)) {
         throw new RateUnavailableError(`Unsupported currency: ${currency}`);
     }
 
     const cached = await readCachedRates(supabase);
-    if (cached[target]) return { currency: target, ...cached[target] };
+    if (cached[target]) {
+        const age = rateAgeSeconds(cached[target].fetched_at);
+        const fresh = maxAgeSeconds === null || (age !== null && age <= maxAgeSeconds);
+        if (maxAgeSeconds !== null && age !== null) recordRateAge(target, age);
+        if (fresh) return { currency: target, ...cached[target] };
+
+        recordStaleRate(target);
+        console.warn(
+            `ALERT: cached ${target}/${QUOTE_CURRENCY} rate is ${age === null ? 'undated' : `${age}s old`}, over the ${maxAgeSeconds}s limit`
+        );
+    }
 
     if (!allowNetwork) return null;
 
@@ -233,6 +255,7 @@ async function quoteUsdcAmount({
     fetchImpl,
     allowNetwork = true,
     enforceSlippage = true,
+    maxAgeSeconds = MAX_RATE_AGE_SECONDS,
 } = {}) {
     if (!plan) throw new RateUnavailableError('Plan is required to quote an amount');
 
@@ -243,13 +266,16 @@ async function quoteUsdcAmount({
             rate: null,
             quoted_rate: null,
             fetched_at: null,
+            rate_age_seconds: null,
         };
     }
 
     const currency = String(plan.currency).toUpperCase();
-    const rateInfo = await getRate({ supabase, fetchImpl, currency, allowNetwork });
+    const rateInfo = await getRate({ supabase, fetchImpl, currency, allowNetwork, maxAgeSeconds });
     if (!rateInfo) {
-        throw new RateUnavailableError(`Exchange rate for ${currency}/${QUOTE_CURRENCY} is unavailable`);
+        throw new RateUnavailableError(
+            `Exchange rate for ${currency}/${QUOTE_CURRENCY} is unavailable or older than ${maxAgeSeconds} seconds`
+        );
     }
 
     if (enforceSlippage) assertSlippage(rateInfo.rate, subscription.quoted_rate);
@@ -262,6 +288,7 @@ async function quoteUsdcAmount({
         rate: rateInfo.rate,
         quoted_rate: subscription.quoted_rate ?? null,
         fetched_at: rateInfo.fetched_at,
+        rate_age_seconds: rateAgeSeconds(rateInfo.fetched_at),
     };
 }
 
@@ -337,6 +364,8 @@ module.exports = {
     SLIPPAGE_TOLERANCE_BPS,
     DEFAULT_SYNC_INTERVAL_MS,
     RATE_SOURCE,
+    MAX_RATE_AGE_SECONDS,
+    rateAgeSeconds,
     SlippageError,
     RateUnavailableError,
     isFiatCurrency,

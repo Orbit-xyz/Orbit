@@ -281,13 +281,30 @@ describe('Migration runner and schema versioning guard (#157)', () => {
     expect(() => loadMigrations(dir)).toThrow(/no "-- migrate:up" section/);
   });
 
+  it('loads every shipped version with unique IDs and both nonempty SQL sections (#455)', () => {
+    const migrations = loadMigrations(MIGRATIONS_DIR);
+    expect(new Set(migrations.map((m) => m.version)).size).toBe(migrations.length);
+    for (const migration of migrations.filter((m) => m.file.endsWith(".sql"))) {
+      const text = fs.readFileSync(path.join(MIGRATIONS_DIR, migration.file), "utf8");
+      expect(text).toMatch(/-- migrate:up/);
+      expect(text).toMatch(/-- migrate:down/);
+    }
+    write("20260105000000_no_down.sql", ["-- migrate:up", "SELECT 1;"].join("\n"));
+    expect(() => loadMigrations(dir)).toThrow(/migrate:down/);
+  });
+
   it('applies and reverts the shipped migrations on top of schema.sql', async () => {
     await db.exec(fs.readFileSync(path.resolve(__dirname, '../schema.sql'), 'utf8'));
     const shipped = loadMigrations(MIGRATIONS_DIR);
     expect(shipped.length).toBeGreaterThan(0);
     for (const m of shipped) expect(m.file).toMatch(/^\d{14}_[a-z0-9_-]+\.(sql|js)$/);
 
+    const catalog = async () => (await db.query(
+      "SELECT table_name,column_name,data_type,is_nullable,column_default FROM information_schema.columns WHERE table_schema='public' AND table_name<>'schema_migrations' ORDER BY table_name,column_name"
+    )).rows;
+    const bootstrap = await catalog();
     expect(await migrateUp(db)).toEqual(shipped.map((m) => m.version));
+    expect(await catalog()).toEqual(bootstrap);
     await assertSchemaCurrent(db);
     await migrateDown(db, { steps: shipped.length });
     expect(await tables()).not.toContain('fiat_subscriptions');

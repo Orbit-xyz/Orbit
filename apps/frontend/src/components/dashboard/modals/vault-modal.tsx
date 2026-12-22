@@ -5,7 +5,6 @@ import { useDialogFocus } from "./use-dialog-focus";
 import { useState, useEffect } from "react";
 import {
   X,
-  Wallet,
   CheckCircle2,
   Shield,
   PauseCircle,
@@ -14,10 +13,12 @@ import {
   Gift,
   ArrowRight,
   RotateCw,
-  Check,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { MerchantUser } from "@/lib/auth-context";
+import { submitChurnSurvey, fetchMerchantProfile, applyRetentionCoupon } from "@/lib/api";
+import { vaultLifecycle } from "@/lib/checkout-soroban";
+import { isDemoModeSession } from "@/lib/demo-mode";
 
 interface VaultModalProps {
   isOpen: boolean;
@@ -31,6 +32,12 @@ export type CancellationReason =
   | "Missing features"
   | "Temporary project paused"
   | "Switched providers";
+
+/** Config fetched from the merchant's profile. null = no offer configured. */
+interface RetentionOfferConfig {
+  percent: number;
+  cycles: number;
+}
 
 export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalProps) {
   const t = useTranslations("VaultModal");
@@ -48,15 +55,57 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
     }
     return "active";
   });
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultReady, setVaultReady] = useState(false);
   const [pauseSuccessMsg, setPauseSuccessMsg] = useState<string | null>(null);
 
   // Cancellation & Retention Survey Flow State
   const [cancelStep, setCancelStep] = useState<"none" | "survey" | "retention_offer" | "confirm_contract">("none");
   const [selectedReason, setSelectedReason] = useState<CancellationReason>("Too expensive");
   const [feedbackNotes, setFeedbackNotes] = useState("");
-  const [discountAccepted, setDiscountAccepted] = useState(false);
+  const [discountApplied, setDiscountApplied] = useState(false);
+  const [discountError, setDiscountError] = useState<string | null>(null);
+  const [applyingDiscount, setApplyingDiscount] = useState(false);
   const [cancellingOnChain, setCancellingOnChain] = useState(false);
   const [cancelTxHash, setCancelTxHash] = useState<string | null>(null);
+
+  // Merchant retention offer config — fetched once when the modal opens.
+  // null means the merchant has not configured an offer; undefined = not yet loaded.
+  const [retentionOffer, setRetentionOffer] = useState<RetentionOfferConfig | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const demoMode = isDemoModeSession(user?.id);
+    if (demoMode) {
+      // Demo mode: no offer — demo users should not see a promise that cannot be kept.
+      setRetentionOffer(null);
+      return;
+    }
+    fetchMerchantProfile()
+      .then((data) => {
+        const p = data.merchant.retention_offer_percent;
+        const c = data.merchant.retention_offer_cycles;
+        setRetentionOffer(p && c ? { percent: p, cycles: c } : null);
+      })
+      .catch(() => setRetentionOffer(null));
+  }, [isOpen, user?.id]);
+
+  const vaultInput = async () => {
+    const { merchant } = await fetchMerchantProfile();
+    return { subscriber: stellarAddress, merchant: merchant.wallet_address, contractId: merchant.contract_id };
+  };
+  useEffect(() => {
+    if (!isOpen) return;
+    if (isDemoModeSession(user.id)) { setVaultReady(true); return; }
+    let cancelled = false;
+    setVaultReady(false);
+    setVaultError(null);
+    vaultInput().then(input => vaultLifecycle("read", input)).then(result => {
+      if (!cancelled) { setVaultStatus(result.paused ? "paused" : "active"); setVaultReady(true); }
+    }).catch(err => { if (!cancelled) setVaultError(err instanceof Error ? err.message : "Unable to load vault"); });
+    return () => { cancelled = true; };
+  }, [isOpen, stellarAddress, user.id]);
 
   const dialogRef = useDialogFocus(isOpen, onClose);
 
@@ -75,68 +124,120 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
   };
 
   // Toggle Vault Status between Active and Paused without destroying allowance
-  const handleTogglePause = () => {
+  const handleTogglePause = async () => {
+    if (!vaultReady || vaultBusy || cancellingOnChain) return;
+    setPauseSuccessMsg(null);
     const nextStatus = vaultStatus === "active" ? "paused" : "active";
-    setVaultStatus(nextStatus);
-    if (typeof window !== "undefined") {
+    let confirmedHash: string | undefined;
+    const demoMode = isDemoModeSession(user?.id);
+    if (!demoMode) {
+      try {
+        setVaultBusy(true);
+        setVaultError(null);
+        const result = await vaultLifecycle(nextStatus === "paused" ? "pause" : "resume", await vaultInput());
+        confirmedHash = result.txHash;
+      } catch (err) {
+        setVaultError(err instanceof Error ? err.message : "Failed to update vault status on-chain.");
+        return;
+      } finally { setVaultBusy(false); }
+    } else if (typeof window !== "undefined") {
       localStorage.setItem(`orbit_vault_status_${user.id || "default"}`, nextStatus);
     }
-    setPauseSuccessMsg(
+    setVaultStatus(nextStatus);
+    setPauseSuccessMsg((
       nextStatus === "paused"
         ? "Vault paused. Allowance is preserved on-chain, but automated pull settlements are suspended."
         : "Vault resumed. Automated pull settlement scheduling is now active."
-    );
+      ) + (confirmedHash ? ` Transaction: ${confirmedHash}` : ""));
     setTimeout(() => setPauseSuccessMsg(null), 4000);
   };
 
-  // Accept Retention Discount (50% off next 2 months)
-  const handleAcceptDiscount = () => {
-    setDiscountAccepted(true);
-    // Record retention offer acceptance & survey response
-    if (typeof window !== "undefined") {
-      try {
-        const stored = JSON.parse(localStorage.getItem("orbit_churn_survey_responses") || "[]");
-        stored.push({
-          reason: selectedReason,
-          notes: feedbackNotes,
-          retention_accepted: true,
-          timestamp: new Date().toISOString(),
-        });
-        localStorage.setItem("orbit_churn_survey_responses", JSON.stringify(stored));
-        localStorage.setItem(`orbit_discount_applied_${user.id || "default"}`, "50%");
-      } catch {}
+  // After completing the survey step, go to retention offer if one is configured,
+  // otherwise go straight to contract confirmation.
+  const handleSurveyContinue = () => {
+    setCancelStep(retentionOffer ? "retention_offer" : "confirm_contract");
+  };
+
+  // Accept Retention Discount — calls the backend to actually apply the coupon.
+  const handleAcceptDiscount = async () => {
+    if (!retentionOffer) return;
+    setApplyingDiscount(true);
+    setDiscountError(null);
+    try {
+      const walletAddress = user.walletAddress || user.linkedVaults?.stellar || "";
+      // We need a subscription_id. The vault modal is opened in the subscriber's
+      // context; user.subscriptionId is set by the portal/vault page.
+      const subscriptionId: string | undefined = (user as unknown as Record<string, unknown>).subscriptionId as string | undefined;
+      if (!subscriptionId) {
+        throw new Error("No active subscription found for this vault.");
+      }
+      await applyRetentionCoupon({
+        subscriptionId,
+        customerWalletAddress: walletAddress,
+        churnReason: selectedReason,
+        churnComment: feedbackNotes || null,
+      });
+      setDiscountApplied(true);
+      setTimeout(() => {
+        setCancelStep("none");
+        setDiscountApplied(false);
+        onClose();
+      }, 2000);
+    } catch (err) {
+      setDiscountError(
+        err instanceof Error ? err.message : "Could not apply the discount. You can still cancel your vault below."
+      );
+    } finally {
+      setApplyingDiscount(false);
     }
-    setTimeout(() => {
-      setCancelStep("none");
-      setDiscountAccepted(false);
-      onClose();
-    }, 1500);
   };
 
   // Confirm Final On-Chain Cancellation calling contract cancel_vault
   const handleConfirmCancelVault = async () => {
+    if (!vaultReady || vaultBusy || cancellingOnChain) return;
+    setVaultError(null);
     setCancellingOnChain(true);
     try {
-      // Simulate on-chain Soroban cancel_vault call with Freighter confirmation
-      await new Promise((resolve) => setTimeout(resolve, 1400));
-      const simulatedTxHash = "c9a4b3d8" + Math.random().toString(16).slice(2, 10) + "7e1f402";
-      setCancelTxHash(simulatedTxHash);
-
-      // Record survey in aggregated churn metrics
-      if (typeof window !== "undefined") {
-        try {
-          const stored = JSON.parse(localStorage.getItem("orbit_churn_survey_responses") || "[]");
-          stored.push({
+      const demoMode = isDemoModeSession(user?.id);
+      if (!demoMode) {
+        const res = await vaultLifecycle("cancel", await vaultInput());
+        if (!res.txHash) {
+          throw new Error("On-chain cancel_vault did not return a transaction hash.");
+        }
+        setCancelTxHash(res.txHash);
+        setVaultReady(false);
+        if (user?.id) {
+          void submitChurnSurvey({
+            merchant_id: user.id,
+            subscriber_wallet: stellarAddress,
             reason: selectedReason,
-            notes: feedbackNotes,
+            comment: feedbackNotes || null,
             retention_accepted: false,
-            cancelled_tx: simulatedTxHash,
-            timestamp: new Date().toISOString(),
-          });
-          localStorage.setItem("orbit_churn_survey_responses", JSON.stringify(stored));
-          localStorage.setItem(`orbit_vault_status_${user.id || "default"}`, "churned");
-        } catch {}
+          }, user.walletProvider).catch(() => {});
+        }
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 1400));
+        const simulatedTxHash = "c9a4b3d8" + Math.random().toString(16).slice(2, 10) + "7e1f402";
+        setCancelTxHash(simulatedTxHash);
+        if (typeof window !== "undefined") {
+          try {
+            const stored = JSON.parse(localStorage.getItem("orbit_churn_survey_responses") || "[]");
+            stored.push({
+              reason: selectedReason,
+              notes: feedbackNotes,
+              retention_accepted: false,
+              cancelled_tx: simulatedTxHash,
+              timestamp: new Date().toISOString(),
+            });
+            localStorage.setItem("orbit_churn_survey_responses", JSON.stringify(stored));
+            localStorage.setItem(`orbit_vault_status_${user.id || "default"}`, "churned");
+          } catch {}
+        }
       }
+    } catch (err) {
+      setVaultError(
+        err instanceof Error ? err.message : "Failed to cancel vault on-chain."
+      );
     } finally {
       setCancellingOnChain(false);
     }
@@ -227,7 +328,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
               </button>
               <button
                 type="button"
-                onClick={() => setCancelStep("retention_offer")}
+                onClick={handleSurveyContinue}
                 className="button button-primary text-xs h-9 px-4 inline-flex items-center gap-1.5"
               >
                 <span>Continue</span>
@@ -238,7 +339,8 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
         )}
 
         {/* Cancellation Flow Step: Merchant Retention Discount Offer */}
-        {cancelStep === "retention_offer" && (
+        {/* Only shown when the merchant has configured an offer (retentionOffer !== null). */}
+        {cancelStep === "retention_offer" && retentionOffer && (
           <div className="mt-5 space-y-4">
             <div className="p-4 rounded-xl bg-purple-50 border border-purple-200 text-purple-950">
               <div className="flex items-center gap-2 font-bold text-sm text-purple-900">
@@ -247,24 +349,48 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
               </div>
               <p className="text-xs text-purple-800 mt-1.5 leading-relaxed">
                 Before you completely cancel your contract allowance, we would love to keep you onboard.
-                Accept <strong>50% off your next 2 billing cycles</strong> applied automatically to your next Soroban pull invoice.
+                Accept{" "}
+                <strong>
+                  {retentionOffer.percent}% off your next {retentionOffer.cycles} billing{" "}
+                  {retentionOffer.cycles === 1 ? "cycle" : "cycles"}
+                </strong>{" "}
+                applied to your subscription.
               </p>
             </div>
 
-            {discountAccepted ? (
+            {discountApplied ? (
               <div className="p-3.5 rounded-lg bg-emerald-50 text-emerald-900 text-xs flex items-center gap-2 font-medium">
                 <CheckCircle2 size={16} className="text-emerald-600" />
-                <span>Retention discount applied! Your next pull invoice is updated to 50% off.</span>
+                <span>
+                  Retention discount applied — {retentionOffer.percent}% off your next{" "}
+                  {retentionOffer.cycles} {retentionOffer.cycles === 1 ? "cycle" : "cycles"}.
+                  You will need to re-authorize your vault at the new price before the next pull.
+                </span>
               </div>
             ) : (
               <div className="space-y-2 pt-2">
+                {discountError && (
+                  <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-900 text-xs">
+                    {discountError}
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={handleAcceptDiscount}
-                  className="w-full py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs transition-colors flex items-center justify-center gap-2"
+                  disabled={applyingDiscount}
+                  className="w-full py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
                 >
-                  <Gift size={14} />
-                  <span>Claim 50% Off &amp; Keep Vault Active</span>
+                  {applyingDiscount ? (
+                    <>
+                      <RotateCw size={14} className="animate-spin" />
+                      <span>Applying discount…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Gift size={14} />
+                      <span>Claim {retentionOffer.percent}% Off &amp; Keep Vault Active</span>
+                    </>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -322,7 +448,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
                   <button
                     type="button"
                     onClick={handleConfirmCancelVault}
-                    disabled={cancellingOnChain}
+                    disabled={cancellingOnChain || !vaultReady || vaultBusy}
                     className="button button-primary text-xs h-9 px-4 bg-red-600 hover:bg-red-700 text-white disabled:opacity-50 inline-flex items-center gap-1.5"
                   >
                     {cancellingOnChain ? (
@@ -340,6 +466,8 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
           </div>
         )}
 
+        {vaultError && <p role="alert" className="text-red-700 text-xs mt-2">{vaultError}</p>}
+
         {/* Default View: Vault Settings, Status Toggle, and Cancel Flow Trigger */}
         {cancelStep === "none" && (
           <form onSubmit={handleSave} className="mt-5 space-y-5">
@@ -348,7 +476,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
               <div className="flex items-center justify-between">
                 <div>
                   <div className="text-xs font-bold text-black flex items-center gap-1.5">
-                    {vaultStatus === "active" ? (
+                    {!vaultReady ? <span className="text-neutral-600">Vault status unavailable</span> : vaultStatus === "active" ? (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-mono font-bold">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
                         ACTIVE ALLOWANCE
@@ -361,7 +489,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
                     )}
                   </div>
                   <p className="text-[11px] text-neutral-500 mt-1">
-                    {vaultStatus === "active"
+                    {!vaultReady ? "Confirm the subscriber and merchant wallets to load the vault." : vaultStatus === "active"
                       ? "Automated pull execution is active per interval schedule."
                       : "Pulls suspended without destroying contract allowance."}
                   </p>
@@ -370,6 +498,7 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
                 <button
                   type="button"
                   onClick={handleTogglePause}
+                  disabled={!vaultReady || vaultBusy}
                   className={`text-xs px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition-colors shadow-2xs ${
                     vaultStatus === "active"
                       ? "bg-white border border-black/15 text-neutral-800 hover:bg-neutral-100"

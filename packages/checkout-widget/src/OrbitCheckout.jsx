@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { resolveCheckoutTheme } from "./checkoutTheme";
 import { classifyLatency, probeRpcWithFallback } from "./rpcLatency";
-import { calculateSetupFeeBreakdown, initialAuthAmountWithSetupFee } from "./setupFee";
+import { calculateSetupFeeBreakdown, normalizeSetupFee } from "./setupFee";
 import { checkUsdcReadiness, usdcReadinessMessage } from "./usdcReadiness";
 import { formatPromoTerms, promoAuthorization, validatePromoCode } from "./promo";
 import {
@@ -46,7 +46,6 @@ import {
   authorizePlan,
   authorizePlanAtomic,
   PendingTransactionError,
-  pollTransaction,
   preflightPlan,
 } from "./soroban";
 import {
@@ -89,8 +88,17 @@ import {
   allbridgeUrl,
   watchForBridgedFunds,
 } from "./bridge";
-import { savePendingSession, loadPendingSession, clearPendingSession } from "./pendingSession"; // #265
+import { savePendingTransaction, loadPendingTransaction, clearPendingTransaction, resumePendingTransaction, savePendingSubscription } from "./pendingSession"; // #265, #502, #484
 import { createTranslator } from "./i18n"; // #264
+import {
+  buildShareText,
+  cadenceLabel,
+  downloadReceiptPng,
+  explorerTxUrl,
+  farcasterShareUrl,
+  shortHash,
+  xShareUrl,
+} from "./receiptCard";
 import {
   DETECTION_TIMEOUT_MS,
   DETECTED_BADGE_LABEL,
@@ -99,12 +107,12 @@ import {
   prioritizeWalletChoices,
 } from "./walletDetection";
 import { parseReferralCode } from "./referral"; // #351
+import { proveWallet, requestWalletChallenge, signWalletChallenge } from "./walletProof"; // #411, #499
 import { initWalletAccountWatcher, promptWalletAccountSwitch } from "./accountSwitcher"; // #352
 import { DEFAULT_SANDBOX_SETTINGS, SANDBOX_PUBLIC_KEY, dispatchSandboxSubscription } from "./sandbox.js"; // #355
 import { SandboxToolbar } from "./SandboxToolbar.jsx"; // #355
 
 const STORAGE_KEY = "orbit:selected-wallet";
-const PENDING_KEY = "orbit:pending-transaction";
 const MOBILE_CONNECT_KEY = "orbit:mobile-connect-pending";
 const MOBILE_CONNECT_EXPIRY_MS = 10 * 60 * 1000;
 /** Extended signing timeout for hardware wallets such as Ledger (#267). */
@@ -305,6 +313,8 @@ customClasses = {},
   });
   const [loading, setLoading] = useState(!planData);
   const [error, setError] = useState("");
+  // #499: customer portal link shown with an "already subscribed" refusal
+  const [portalUrl, setPortalUrl] = useState("");
   const [address, setAddress] = useState("");
   const [showWallets, setShowWallets] = useState(false);
 
@@ -351,6 +361,8 @@ customClasses = {},
   const [isDemo, setIsDemo] = useState(false);
   const [feeEstimate, setFeeEstimate] = useState(null);
   const [pending, setPending] = useState(null);
+  const [recoveryTransaction, setRecoveryTransaction] = useState(null);
+  const recoveryDelivered = useRef(false);
   const [confirmingSeconds, setConfirmingSeconds] = useState(60);
   const [confirming, setConfirming] = useState(false);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
@@ -416,6 +428,34 @@ customClasses = {},
     }
     return undefined;
   }, [receipt]);
+
+  // Confetti celebration (#294): lazy-loaded, respects reduced motion, cleaned up on dismissal
+  useEffect(() => {
+    if (!receipt || receipt.demo || receipt.recovered) return undefined;
+    let cancelled = false;
+    let confettiModule = null;
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (!reduced) {
+      import("canvas-confetti")
+        .then(({ default: confetti }) => {
+          if (cancelled) return;
+          confettiModule = confetti;
+          confetti({
+            particleCount: isMobile ? 40 : 90,
+            spread: 70,
+            origin: { y: 0.6 },
+            disableForReducedMotion: true,
+          });
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      confettiModule?.reset(); // removes the canvas element
+    };
+  }, [receipt, isMobile]);
 
   // Multi-asset payment (#191): balances, selected pay-with asset, and live swap quote
   const [payWithBalances, setPayWithBalances] = useState([]);
@@ -870,56 +910,99 @@ customClasses = {},
     };
   }, [incomingChannelId, apiUrl]);
 
-  // #265 — session recovery: also check sessionStorage for a non-expired pending session
+  // Transaction recovery (#265, #502): after a reload, keep waiting for a submitted
+  // transaction on the RPC and network it was sent to
   useEffect(() => {
-    const session = loadPendingSession();
-    if (session) {
-      // Merge into the PENDING_KEY transaction shape so the existing poll picks it up
-      if (!localStorage.getItem(PENDING_KEY)) {
-        localStorage.setItem(
-          PENDING_KEY,
-          JSON.stringify({ hash: session.hash, stage: session.stage }),
-        );
+    const transaction = loadPendingTransaction({ defaults: { rpcUrl, networkPassphrase } });
+    if (!transaction) return undefined;
+    let active = true;
+    setPending(transaction);
+    void resumePendingTransaction({
+      transaction,
+      createServer: (url) => new rpc.Server(url),
+      clearOnConfirmed: false,
+      onProgress: ({ remainingMs }) => active && setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
+    }).then(({ status, error: failure }) => {
+      if (!active || status === "pending") return; // still unknown: "Check Again" stays available
+      if (status === "failed") {
+        setPending(null);
+        setError(failure?.message || "Stellar rejected the earlier transaction. You can try again.");
+      } else if (transaction.stage === "approval") {
+        clearPendingTransaction();
+        setPending(null);
+        setError("USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.");
+      } else {
+        if (transaction.subscription) {
+          setPending({ ...transaction, confirmed: true });
+          setRecoveryTransaction(transaction);
+        } else {
+          clearPendingTransaction();
+          setPending(null);
+          setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+        }
       }
-    }
+    });
+    return () => {
+      active = false;
+    };
+    // Runs once on load; a saved transaction carries its own RPC and network
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    const saved = localStorage.getItem(PENDING_KEY);
-    if (!saved) return undefined;
-    let transaction;
-    try {
-      transaction = JSON.parse(saved);
-    } catch {
-      localStorage.removeItem(PENDING_KEY);
-      return undefined;
+  const finishRecoveredSubscription = async (transaction) => {
+    const context = transaction?.subscription;
+    if (!context || recoveryDelivered.current) return;
+    if (!address) {
+      setError("Reconnect the wallet used for this checkout to finish the subscription.");
+      return;
     }
-    setPending(transaction);
-    pollTransaction(new rpc.Server(rpcUrl), transaction.hash, {
-      onProgress: ({ remainingMs }) =>
-        setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
-    })
-      .then(() => {
-        localStorage.removeItem(PENDING_KEY);
-        clearPendingSession(); // #265: clear sessionStorage on success
-        setPending(null);
-        if (transaction.stage === "approval") {
-          setError(
-            "USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.",
-          );
-        } else {
-          setReceipt({ vaultHash: transaction.hash, recovered: true });
-        }
-      })
-      .catch((reason) => {
-        if (!(reason instanceof PendingTransactionError)) {
-          localStorage.removeItem(PENDING_KEY);
-          clearPendingSession(); // #265: clear sessionStorage on final failure
-          setPending(null);
-        }
+    if (address !== context.customerWalletAddress) {
+      setError("Connect the same wallet that created the vault before finishing the subscription.");
+      return;
+    }
+    recoveryDelivered.current = true;
+    setProcessing(true);
+    setError("");
+    try {
+      const activeWallet = passkeyAdapter || StellarWalletsKit;
+      const proof = await proveWallet({ apiUrl, wallet: activeWallet, address, planId: context.planId, networkPassphrase });
+      let response = await fetch(`${apiUrl}/subscriptions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Idempotency-Key": context.idempotencyKey },
+        body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: proof, vault_tx_hash: transaction.hash }),
       });
-    return undefined;
-  }, [rpcUrl]);
+      if (response.status === 401) {
+        const retryProof = await proveWallet({ apiUrl, wallet: activeWallet, address, planId: context.planId, networkPassphrase });
+        const retry = await fetch(`${apiUrl}/subscriptions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "Idempotency-Key": context.idempotencyKey },
+          body: JSON.stringify({ plan_id: context.planId, customer_wallet_address: context.customerWalletAddress, metadata: context.metadata || {}, coupon_code: context.couponCode || undefined, referral_code: context.referralCode || undefined, wallet_proof: retryProof, vault_tx_hash: transaction.hash }),
+        });
+        if (!retry.ok) throw new Error((await retry.json().catch(() => ({}))).error || "Could not finish the subscription.");
+        response = retry;
+      } else if (!response.ok) {
+        throw new Error((await response.json().catch(() => ({}))).error || "Could not finish the subscription.");
+      }
+      const payload = await response.json().catch(() => ({}));
+      const subscription = payload.subscription || payload;
+      clearPendingTransaction();
+      setPending(null);
+      setRecoveryTransaction(null);
+      setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+      const event = { vaultId: subscription.vault_id || subscription.vaultId || subscription.id || transaction.hash, subscriptionId: subscription.id, planId: context.planId, txHash: transaction.hash, metadata: context.metadata || {}, recovered: true };
+      dispatch("orbit:subscribed", event);
+      onSuccess?.(event);
+    } catch (reason) {
+      recoveryDelivered.current = false;
+      setError(reason?.message || "Could not finish the subscription. Try again.");
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (recoveryTransaction && address) void finishRecoveredSubscription(recoveryTransaction);
+  }, [recoveryTransaction, address]);
 
   // Restore a mobile app-switch handoff (#220): we left for LOBSTR/Hana's own app and may be
   // returning to this same tab, or to a reloaded one if the OS reclaimed it under memory pressure.
@@ -1490,6 +1573,7 @@ customClasses = {},
       }, HW_SIGN_TIMEOUT_MS);
     }
     setError("");
+    setPortalUrl("");
     try {
       if (isDemo) {
         setReceipt({ demo: true });
@@ -1498,6 +1582,14 @@ customClasses = {},
 
       const planToUse = activePlan || plan;
       const activeWallet = passkeyAdapter || StellarWalletsKit;
+      // #499: ask for the wallet challenge before anything else. The backend refuses
+      // it when the subscription would be refused, so the customer signs nothing:
+      // no smart-wallet deployment, no proof, no allowance and no vault.
+      const firstChallenge = await requestWalletChallenge({
+        apiUrl,
+        address,
+        planId: plan.id || planId,
+      });
       const preflight = await preflightPlan({
         wallet: activeWallet,
         address,
@@ -1532,10 +1624,47 @@ customClasses = {},
         ...baseAuthTerms,
         amount: initialAuthAmountWithSetupFee(baseAuthTerms.amount, setupFee),
       };
+      // #368: the vault charges its amount every cycle, so a one-time fee cannot be folded
+      // into it. Refuse rather than overcharge until create_vault_with_setup_fee is wired in.
+      if (normalizeSetupFee(setupFee) > 0) {
+        throw new Error("Setup fees are not supported by this checkout yet.");
+      }
+      // #299: with a promo, the vault and allowance follow the discounted schedule
+      const authTerms = promoAuthorization(planToUse, appliedCoupon);
+      // #411: signed before any payment, so declining it costs the customer nothing
+      const requestProof = () =>
+        proveWallet({
+          apiUrl,
+          wallet: activeWallet,
+          address,
+          planId: plan.id || planId,
+          networkPassphrase,
+        });
+      const walletProof = await signWalletChallenge({
+        wallet: activeWallet,
+        address,
+        challenge: firstChallenge,
+        networkPassphrase,
+      });
+      const finalMetadata = {
+        ...formData,
+        ...(captureEmail && customerEmail.trim() ? { email: customerEmail.trim() } : {}),
+        ...(activeReferralCode ? { referral_code: activeReferralCode, referralCode: activeReferralCode } : {}),
+      };
+      const idempotencyKey = crypto.randomUUID();
+      const pendingSubscription = {
+        planId: plan.id || planId,
+        customerWalletAddress: address,
+        metadata: finalMetadata,
+        couponCode: appliedCoupon?.code,
+        referralCode: activeReferralCode || undefined,
+        idempotencyKey,
+      };
+      savePendingSubscription(pendingSubscription);
       setConfirming(true);
       setConfirmingSeconds(60);
 
-let hashes;
+      let hashes;
       if (isSwap) {
         hashes = {
           approvalHash: null,
@@ -1557,17 +1686,9 @@ let hashes;
             routerAddress: planToUse.swap_router_address,
             maxInputStroops: swapQuote.maxInputStroops,
             onSubmitted: ({ stage, hash }) => {
-              localStorage.setItem(
-                PENDING_KEY,
-                JSON.stringify({ stage, hash, planId: planToUse.id || planId }),
-              );
-              savePendingSession({
-                hash,
-                stage,
-                planId: planToUse.id || planId,
-                merchantAddress: planToUse.merchant_address,
-              }); // #265
-              setPending({ stage, hash });
+              const entry = { stage, hash, planId: planToUse.id || planId, rpcUrl, networkPassphrase, subscription: pendingSubscription };
+              savePendingTransaction(entry);
+              setPending(entry);
             },
             onProgress: ({ remainingMs }) =>
               setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
@@ -1591,16 +1712,9 @@ let hashes;
           includeTrustline: true,
           baseFee: feeBreakdown.feePerOpStroops,
           onSubmitted: ({ stage, hash, sponsored }) => {
-            localStorage.setItem(
-              PENDING_KEY,
-              JSON.stringify({
-                stage,
-                hash,
-                planId: planToUse.id || planId,
-                sponsored,
-              }),
-            );
-            setPending({ stage, hash, sponsored });
+            const entry = { stage, hash, planId: planToUse.id || planId, sponsored, rpcUrl, networkPassphrase, subscription: pendingSubscription };
+            savePendingTransaction(entry);
+            setPending(entry);
           },
           onProgress: ({ remainingMs }) =>
             setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
@@ -1633,39 +1747,41 @@ let hashes;
           baseFee: feeBreakdown.feePerOpStroops,
           preflight,
           onSubmitted: ({ stage, hash }) => {
-            localStorage.setItem(
-              PENDING_KEY,
-              JSON.stringify({ stage, hash, planId: plan.id || planId }),
-            );
-            setPending({ stage, hash });
+            const entry = { stage, hash, planId: plan.id || planId, rpcUrl: activeRpcUrl, networkPassphrase, subscription: pendingSubscription };
+            savePendingTransaction(entry);
+            setPending(entry);
           },
           onProgress: ({ remainingMs }) =>
             setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
         });
       }
 
-      const finalMetadata = {
-        ...formData,
-        ...(captureEmail && customerEmail.trim() ? { email: customerEmail.trim() } : {}),
-        ...(activeReferralCode ? { referral_code: activeReferralCode, referralCode: activeReferralCode } : {}),
-      };
+      const recordSubscription = (wallet_proof) =>
+        fetch(`${apiUrl}/subscriptions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "Idempotency-Key": idempotencyKey },
+          body: JSON.stringify({
+            plan_id: plan.id || planId,
+            customer_wallet_address: address,
+            metadata: finalMetadata,
+            coupon_code: appliedCoupon?.code,
+            referral_code: activeReferralCode || undefined,
+            wallet_proof,
+            // The backend checks this vault on-chain before activating the subscription (#498)
+            vault_tx_hash: hashes?.vaultHash || undefined,
+          }),
+        });
+      let response = await recordSubscription(walletProof);
+      // The proof can expire during a slow on-chain handshake; the vault already exists, so sign again
+      if (response.status === 401) response = await recordSubscription(await requestProof());
 
-      const response = await fetch(`${apiUrl}/subscriptions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          plan_id: plan.id || planId,
-          customer_wallet_address: address,
-          metadata: finalMetadata,
-          coupon_code: appliedCoupon?.code,
-          referral_code: activeReferralCode || undefined,
-        }),
-      });
-
-      if (!response.ok)
-        throw new Error(
-          (await response.json()).error || "Could not record the subscription.",
-        );
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        const recordError = new Error(failure.error || "Could not record the subscription.");
+        recordError.code = failure.code;
+        recordError.portalUrl = failure.portal_url;
+        throw recordError;
+      }
       const payload = await response.json();
       const subscription = payload.subscription || payload;
       if (incomingChannelId && !isDemo) {
@@ -1682,12 +1798,14 @@ let hashes;
           customerWalletAddress: address,
         });
       }
-      localStorage.removeItem(PENDING_KEY);
+      clearPendingTransaction();
       setPending(null);
       setReceipt(hashes);
       const subscriptionEventPayload = {
         vaultId: subscription.vault_id || subscription.vaultId || subscription.id,
         subscriptionId: subscription.id,
+        // "pending_vault" until the backend has confirmed the vault on-chain (#498)
+        status: subscription.status,
         planId: (planToUse && planToUse.id) || plan.id || planId,
         txHash: hashes.vaultHash,
         metadata: finalMetadata,
@@ -1700,14 +1818,23 @@ let hashes;
       onSuccess?.(subscriptionEventPayload);
     } catch (reason) {
       if (reason instanceof PendingTransactionError) {
-        setPending({ stage: "transaction", hash: reason.hash });
+        // Not a failure: the saved entry keeps the RPC and network it was sent to
+        setPending((current) => (current?.hash === reason.hash
+          ? current
+          : { stage: "transaction", hash: reason.hash, rpcUrl: activeRpcUrl, networkPassphrase }));
       } else {
         const message =
           reason?.message ||
           "Authorization failed. No subscription was recorded.";
+        const alreadySubscribed = reason?.code === "already_subscribed";
         setError(message);
-        dispatch("orbit:error", { message });
-        onError?.({ code: "SUBSCRIBE_FAILED", message });
+        setPortalUrl(alreadySubscribed && reason.portalUrl ? reason.portalUrl : "");
+        dispatch("orbit:error", { message, ...(alreadySubscribed ? { code: "ALREADY_SUBSCRIBED", portalUrl: reason.portalUrl } : {}) });
+        onError?.({
+          code: alreadySubscribed ? "ALREADY_SUBSCRIBED" : "SUBSCRIBE_FAILED",
+          message,
+          ...(alreadySubscribed ? { portalUrl: reason.portalUrl } : {}),
+        });
       }
     } finally {
       setConfirming(false);
@@ -1721,22 +1848,31 @@ let hashes;
     setError("");
     setConfirming(true);
     try {
-      await pollTransaction(new rpc.Server(rpcUrl), pending.hash, {
-        onProgress: ({ remainingMs }) =>
-          setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
+      const transaction = { rpcUrl: activeRpcUrl, networkPassphrase, ...pending };
+      const { status, error: failure } = await resumePendingTransaction({
+        transaction,
+        createServer: (url) => new rpc.Server(url),
+        onProgress: ({ remainingMs }) => setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
+        clearOnConfirmed: false,
       });
-      localStorage.removeItem(PENDING_KEY);
-      setPending(null);
-      if (pending.stage === "approval") {
+      if (status === "pending") return; // still unknown: never reported as failed
+      if (status === "failed") {
+        setPending(null);
+        setError(failure.message);
+      } else if (transaction.stage === "approval") {
         setError(
           "USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.",
         );
       } else {
-        setReceipt({ vaultHash: pending.hash, recovered: true });
+        if (transaction.subscription) {
+          setPending({ ...transaction, confirmed: true });
+          setRecoveryTransaction(transaction);
+        } else {
+          clearPendingTransaction();
+          setPending(null);
+          setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+        }
       }
-    } catch (reason) {
-      if (!(reason instanceof PendingTransactionError))
-        setError(reason.message);
     } finally {
       setConfirming(false);
       setProcessing(false);
@@ -2361,8 +2497,8 @@ let hashes;
           padding: '12px 14px',
           border: '1px solid #ef4444',
           borderRadius: 'var(--orbit-radius)',
-          background: actualTheme === 'dark' ? 'rgba(239, 68, 68, 0.15)' : '#fef2f2',
-          color: actualTheme === 'dark' ? '#fca5a5' : '#991b1b',
+          background: 'rgba(239, 68, 68, 0.15)',
+          color: 'inherit',
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
             <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#ef4444', display: 'inline-block' }} />
@@ -2434,27 +2570,38 @@ let hashes;
         <div role="status" className="orbit-pending">
           <h3>Transaction Pending</h3>
           <p>
-            Stellar is still processing this transaction. Your funds are not
-            lost.
+            {pending.confirmed
+              ? "The vault is confirmed. Finish recording the subscription to complete checkout."
+              : "Stellar is still processing this transaction. Your funds are not lost."}
           </p>
           <code>{pending.hash}</code>
           <p>
             <a
-              href={`https://stellar.expert/explorer/testnet/tx/${pending.hash}`}
+              href={explorerTxUrl(pending.hash, (pending.networkPassphrase || networkPassphrase) === Networks.PUBLIC)}
               target="_blank"
               rel="noreferrer"
             >
               View on Stellar Expert
             </a>
           </p>
-          <button
+          {pending.confirmed && pending.subscription && (
+            <button
+              className={customClasses.button}
+              style={styles.button}
+              disabled={processing}
+              onClick={() => void finishRecoveredSubscription(pending)}
+            >
+              {processing ? "Finishing subscription…" : "Finish subscription"}
+            </button>
+          )}
+          {!pending.confirmed && <button
             className={customClasses.button}
             style={styles.button}
             disabled={processing}
             onClick={checkPending}
           >
             Check Again
-          </button>
+          </button>}
         </div>
       )}
 
@@ -2477,21 +2624,67 @@ let hashes;
           </h3>
           {receipt.recovered && (
             <p>
-              Check with the merchant that your subscription was recorded. A
-              confirmed transaction alone does not prove the subscription record
-              exists.
+              Your vault confirmation was recovered and the subscription record
+              has been completed.
             </p>
           )}
           {receipt.mobile && <p>Mobile wallet approval verified on Stellar.</p>}
           {receipt.vaultHash && (
             <a
-              href={`https://stellar.expert/explorer/testnet/tx/${receipt.vaultHash}`}
+              href={explorerTxUrl(receipt.vaultHash, (receipt.networkPassphrase || networkPassphrase) === Networks.PUBLIC)}
               target="_blank"
               rel="noreferrer"
             >
               View vault transaction
             </a>
           )}
+          {receipt.vaultHash && !receipt.demo && (() => {
+            const isMainnet = (receipt.networkPassphrase || networkPassphrase) === Networks.PUBLIC;
+            const details = {
+              merchant: plan.merchants?.name || "Orbit merchant",
+              plan: plan.name,
+              amount: `${planAmountUsdc} USDC`,
+              cadence: cadenceLabel(plan.interval_seconds),
+              hash: receipt.vaultHash,
+            };
+            const shareText = buildShareText(plan.name);
+            return (
+              <div className="orbit-receipt-badge" aria-label="Subscription receipt">
+                <dl style={{ textAlign: "left", margin: "12px 0" }}>
+                  <dt>Merchant</dt><dd>{details.merchant}</dd>
+                  <dt>Plan</dt><dd>{details.plan}</dd>
+                  <dt>Amount</dt><dd>{details.amount}</dd>
+                  <dt>Cadence</dt><dd>{details.cadence}</dd>
+                  <dt>Transaction</dt>
+                  <dd>
+                    <a
+                      href={explorerTxUrl(details.hash, isMainnet)}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={details.hash}
+                    >
+                      {shortHash(details.hash)}
+                    </a>
+                  </dd>
+                </dl>
+                <a href={xShareUrl(shareText)} target="_blank" rel="noopener noreferrer">
+                  Share on X
+                </a>
+                {" · "}
+                <a href={farcasterShareUrl(shareText)} target="_blank" rel="noopener noreferrer">
+                  Share on Farcaster
+                </a>
+                <br />
+                <button
+                  type="button"
+                  style={styles.cancel}
+                  onClick={() => downloadReceiptPng(details).catch(() => setError("Could not save receipt."))}
+                >
+                  Download receipt (PNG)
+                </button>
+              </div>
+            );
+          })()}
           <br />
           <button style={styles.cancel} onClick={disconnect}>
             Start over
@@ -2871,6 +3064,14 @@ let hashes;
       {error && (
         <p role="alert" style={styles.error}>
           {error}
+          {portalUrl && (
+            <>
+              {" "}
+              <a href={portalUrl} target="_blank" rel="noopener noreferrer">
+                Open the customer portal
+              </a>
+            </>
+          )}
         </p>
       )}
 

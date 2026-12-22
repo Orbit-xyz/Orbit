@@ -137,6 +137,10 @@ const createInMemoryRecoverySupabase = (apiKeyRow = null) => {
             filters.push((r) => (r[col] ?? null) === val);
             return query;
           },
+          neq: (col, val) => {
+            filters.push((r) => r[col] !== val);
+            return query;
+          },
           order: () => query,
           limit: () => query,
           maybeSingle: async () => {
@@ -457,6 +461,20 @@ describe('Contract State Snapshot Backup & Disaster Recovery Sync (#185)', () =>
     expect(activeSub.status).toBe('active');
     expect(pastDueSub.status).toBe('past_due');
     expect(pastDueSub.dunning_status).toBe('pending');
+
+    // #499: a cancelled subscription is history. Restoring the same vault again
+    // creates a new open row and never reopens or overwrites the cancelled one.
+    activeSub.status = 'cancelled';
+    const cancelledId = activeSub.id;
+    await runCliRecovery({ argv: ['--file', snapFile], supabase, logger: { log: vi.fn() } });
+    const forSubscriber = supabase.tables.subscriptions.filter((s) => s.customer_wallet_address === SUBSCRIBER_1);
+    expect(forSubscriber).toHaveLength(2);
+    expect(forSubscriber.find((s) => s.id === cancelledId).status).toBe('cancelled');
+    expect(forSubscriber.filter((s) => s.status !== 'cancelled')).toHaveLength(1);
+
+    // A further run restores into that open row instead of adding another one
+    await runCliRecovery({ argv: ['--file', snapFile], supabase, logger: { log: vi.fn() } });
+    expect(supabase.tables.subscriptions.filter((s) => s.customer_wallet_address === SUBSCRIBER_1)).toHaveLength(2);
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });

@@ -1,6 +1,12 @@
 const crypto = require('crypto');
 
 const API_KEY_ENVIRONMENTS = ['live', 'test'];
+const API_KEY_SCOPES = Object.freeze([
+    'pull:execute',
+    'plans:write',
+    'subscribers:read',
+    'webhooks:admin',
+]);
 // orb_<environment>_<32 random bytes as hex>
 const API_KEY_PATTERN = /^orb_(live|test)_([0-9a-f]{64})$/;
 // Number of secret hex characters kept in the stored prefix, e.g. orb_live_71c2
@@ -8,7 +14,7 @@ const PREFIX_SECRET_CHARS = 4;
 // last_used_at is only written when it is older than this, so every request is not a DB write
 const LAST_USED_WRITE_INTERVAL_MS = Number(process.env.API_KEY_LAST_USED_WRITE_INTERVAL_MS) || 60 * 1000;
 
-const API_KEY_SELECT = 'id, merchant_id, name, key_prefix, environment, rate_limit_tier, organization_member_wallet, last_used_at, revoked_at, merchants(id, name, wallet_address)';
+const API_KEY_SELECT = 'id, merchant_id, name, key_prefix, environment, scopes, rate_limit_tier, organization_member_wallet, organization_id, last_used_at, revoked_at, merchants(id, name, wallet_address)';
 
 const hashApiKey = (secret) => crypto.createHash('sha256').update(secret).digest('hex');
 
@@ -31,17 +37,58 @@ const generateApiKey = (environment) => {
 };
 
 // Inserts a key for a merchant. Returns { apiKey, secret }; only the hash is persisted.
-const issueApiKey = async (supabase, { merchantId, name, environment, organizationMemberWallet = null }) => {
+// A member key is bound to the member's wallet and organization (#486).
+const issueApiKey = async (supabase, {
+    merchantId,
+    name,
+    environment,
+    scopes = null,
+    organizationMemberWallet = null,
+    organizationId = null,
+}) => {
     const { secret, prefix, hash } = generateApiKey(environment);
     const row = { merchant_id: merchantId, name, key_prefix: prefix, key_hash: hash, environment };
+    // null preserves the unrestricted behavior of legacy/bootstrap keys. An
+    // explicit array is enforced by authorizeMerchantRoute.
+    if (Array.isArray(scopes)) row.scopes = [...new Set(scopes)];
     if (organizationMemberWallet) row.organization_member_wallet = organizationMemberWallet;
+    if (organizationId) row.organization_id = organizationId;
     const { data, error } = await supabase
         .from('api_keys')
         .insert([row])
-        .select('id, name, key_prefix, environment, organization_member_wallet, created_at, last_used_at, revoked_at')
+        .select('id, name, key_prefix, environment, scopes, organization_member_wallet, organization_id, created_at, last_used_at, revoked_at')
         .single();
     if (error) return { error };
     return { apiKey: data, secret };
+};
+
+/**
+ * The organization role an API key acts with (#486). Keys without a member
+ * wallet (merchant keys created before organizations, and wallet sessions)
+ * act as owner. A member key acts with the member's current role, so a role
+ * change applies on the next request; null means the member was removed.
+ */
+const resolveKeyRole = async (supabase, { merchantId, memberWallet, organizationId }) => {
+    if (!memberWallet) return 'owner';
+    let orgId = organizationId;
+    if (!orgId) {
+        const { data: organization, error } = await supabase
+            .from('organizations')
+            .select('id')
+            .eq('merchant_id', merchantId)
+            .maybeSingle();
+        if (error) throw error;
+        if (!organization) return null;
+        orgId = organization.id;
+    }
+    const { data: membership, error } = await supabase
+        .from('organization_members')
+        .select('role')
+        .eq('organization_id', orgId)
+        .eq('wallet_address', memberWallet)
+        .maybeSingle();
+    if (error) throw error;
+    return membership?.role || null;
 };
 
 const unauthorized = (res, message) => {
@@ -66,26 +113,51 @@ const touchLastUsed = (supabase, keyRow) => {
 };
 
 /**
- * Authenticates `Authorization: Bearer orb_...` requests.
+ * Authenticates merchant API keys and short-lived `oms_...` wallet sessions.
  *
  * The token is hashed and looked up by its SHA-256 digest; revoked keys, keys whose
  * stored prefix/environment disagree with the token, and keys whose merchant no longer
  * exists are all rejected with the same 401. On success binds:
  *   req.merchant = { id, name, wallet_address }
- *   req.apiKey   = { id, name, prefix, environment, tier }
+ *   req.apiKey   = { id, name, prefix, environment, tier, role, authType? }
  */
 const requireApiKey = (getSupabase) => async (req, res, next) => {
     const match = /^Bearer\s+(\S+)\s*$/i.exec(req.get('Authorization') ?? '');
-    if (!match) return unauthorized(res, "Missing API key: send Authorization: Bearer orb_...");
+    if (!match) return unauthorized(res, "Missing merchant credential: send a bearer API key or wallet session");
 
     const secret = match[1];
     const parsed = parseApiKey(secret);
-    if (!parsed) return unauthorized(res, "Malformed API key");
 
     const supabase = getSupabase();
     if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
     try {
+        if (!parsed) {
+            if (secret.startsWith('orb_')) return unauthorized(res, "Malformed API key");
+            if (!/^oms_[0-9a-f]{64}$/.test(secret)) return unauthorized(res, "Invalid merchant credential");
+            const { data: session, error: sessionError } = await supabase
+                .from('merchant_sessions')
+                .select('id, expires_at, revoked_at, merchants(id, name, wallet_address)')
+                .eq('token_hash', hashApiKey(secret))
+                .maybeSingle();
+            if (sessionError) throw sessionError;
+            if (!session || session.revoked_at || new Date(session.expires_at).getTime() <= Date.now() || !session.merchants) {
+                return unauthorized(res, "Invalid or expired wallet session");
+            }
+            req.merchant = session.merchants;
+            req.apiKey = {
+                id: `session:${session.id}`,
+                name: 'Wallet session',
+                environment: 'session',
+                tier: 'free',
+                member_wallet: session.merchants.wallet_address,
+                role: 'owner',
+                authType: 'wallet_session',
+            };
+            req.merchantSession = { id: session.id };
+            return next();
+        }
+
         const { data: keyRow, error } = await supabase
             .from('api_keys')
             .select(API_KEY_SELECT)
@@ -100,6 +172,13 @@ const requireApiKey = (getSupabase) => async (req, res, next) => {
             && keyRow.merchants;
         if (!isActive) return unauthorized(res, "Invalid or revoked API key");
 
+        const role = await resolveKeyRole(supabase, {
+            merchantId: keyRow.merchants.id,
+            memberWallet: keyRow.organization_member_wallet,
+            organizationId: keyRow.organization_id,
+        });
+        if (!role) return unauthorized(res, "Invalid or revoked API key");
+
         req.merchant = keyRow.merchants;
         req.apiKey = {
             id: keyRow.id,
@@ -109,6 +188,9 @@ const requireApiKey = (getSupabase) => async (req, res, next) => {
             // Rate limit quota tier (#231); keys created before tiers existed are free
             tier: keyRow.rate_limit_tier || 'free',
             member_wallet: keyRow.organization_member_wallet || keyRow.merchants.wallet_address,
+            organization_id: keyRow.organization_id || null,
+            scopes: Array.isArray(keyRow.scopes) ? keyRow.scopes : null,
+            role,
         };
         touchLastUsed(supabase, keyRow);
         next();
@@ -120,9 +202,11 @@ const requireApiKey = (getSupabase) => async (req, res, next) => {
 
 module.exports = {
     API_KEY_ENVIRONMENTS,
+    API_KEY_SCOPES,
     generateApiKey,
     hashApiKey,
     parseApiKey,
     issueApiKey,
     requireApiKey,
+    resolveKeyRole,
 };

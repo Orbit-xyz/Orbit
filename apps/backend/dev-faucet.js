@@ -1,9 +1,9 @@
 const { z } = require('zod');
+const { createRateLimiter } = require('./rateLimit');
 const {
     Asset,
     BASE_FEE,
     Horizon,
-    Keypair,
     Networks,
     Operation,
     StrKey,
@@ -15,10 +15,8 @@ const {
  *
  *   fundTestnetAccount(publicKey)  creates/funds an account through Friendbot, retrying
  *                                  transient failures; an already funded account is not an error
- *   ensureUsdcTrustline(keypair)   checks the testnet USDC asset exists, then submits a
- *                                  ChangeTrust unless the account already trusts it
- *   POST /api/dev/fund             bootstraps a dev account in one call; never registered
- *                                  (and refused at request time) when NODE_ENV=production
+ *   prepareUsdcTrustline(publicKey) builds an unsigned ChangeTrust transaction
+ *   POST /api/dev/fund             exists only when explicitly enabled on testnet
  */
 
 const TESTNET_FRIENDBOT_URL = 'https://friendbot.stellar.org';
@@ -36,6 +34,12 @@ class DevFundingError extends Error {
 }
 
 const isProduction = (env = process.env) => env.NODE_ENV === 'production';
+const isTestnet = (env = process.env) =>
+    env.STELLAR_NETWORK_PASSPHRASE === Networks.TESTNET;
+const isEnabled = (env = process.env) =>
+    env.ORBIT_ENABLE_DEV_FAUCET === 'true'
+    && !isProduction(env)
+    && isTestnet(env);
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -86,16 +90,18 @@ const fundTestnetAccount = async (publicKey, {
 };
 
 /**
- * Makes `keypair`'s account trust the testnet USDC asset. Verifies the asset exists
- * on Horizon first, and does nothing when the trustline is already present.
- * Returns { created, alreadyExists, hash, asset }.
+ * Builds an unsigned trustline transaction after verifying the asset and account.
  */
-const ensureUsdcTrustline = async (keypair, {
+const prepareUsdcTrustline = async (publicKey, {
     server = new Horizon.Server(TESTNET_HORIZON_URL),
     assetCode = 'USDC',
     issuer = TESTNET_USDC_ISSUER,
     networkPassphrase = Networks.TESTNET,
 } = {}) => {
+    if (!StrKey.isValidEd25519PublicKey(publicKey || '')) {
+        throw new DevFundingError('public_key must be a valid Stellar account ID (G...)', 400, 'invalid_public_key');
+    }
+
     const asset = new Asset(assetCode, issuer);
     const assetId = `${assetCode}:${issuer}`;
 
@@ -106,7 +112,7 @@ const ensureUsdcTrustline = async (keypair, {
 
     let account;
     try {
-        account = await server.loadAccount(keypair.publicKey());
+        account = await server.loadAccount(publicKey);
     } catch (err) {
         if (err?.response?.status === 404 || err?.name === 'NotFoundError') {
             throw new DevFundingError('Account does not exist yet; fund it before adding a trustline', 409, 'account_not_funded');
@@ -116,90 +122,83 @@ const ensureUsdcTrustline = async (keypair, {
 
     const existing = (account.balances || []).some((balance) =>
         balance.asset_code === assetCode && balance.asset_issuer === issuer);
-    if (existing) return { created: false, alreadyExists: true, hash: null, asset: assetId };
+    if (existing) return { created: false, alreadyExists: true, transaction_xdr: null, asset: assetId };
 
     const transaction = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase })
         .addOperation(Operation.changeTrust({ asset }))
         .setTimeout(60)
         .build();
-    transaction.sign(keypair);
-    const result = await server.submitTransaction(transaction);
-    return { created: true, alreadyExists: false, hash: result?.hash || null, asset: assetId };
+    return {
+        created: true,
+        alreadyExists: false,
+        transaction_xdr: transaction.toXDR(),
+        asset: assetId,
+    };
 };
 
 const fundRequestSchema = z.object({
-    public_key: z.string().optional(),
-    secret_key: z.string().optional(),
+    public_key: z.string(),
     trustline: z.boolean().default(true),
-});
+}).strict();
 
 /**
- * Registers POST /api/dev/fund unless NODE_ENV is production. Body (all optional):
- *   { public_key, secret_key, trustline = true }
- * - secret_key: fund that account and add the USDC trustline (it signs the ChangeTrust)
- * - public_key only: fund it; the trustline is skipped because it cannot be signed
- * - neither: generate a fresh testnet keypair, fund it and add the trustline
- * Returns true when the route was registered.
+ * Registers POST /api/dev/fund only when explicitly enabled outside production on testnet.
+ * The wallet address is the only accepted credential; trustline transactions are unsigned.
  */
 const registerDevFundingRoutes = (app, {
     env = process.env,
     getFetch = () => globalThis.fetch,
     getHorizonServer = () => null,
+    store,
+    windowMs = 60_000,
+    ipLimit = 10,
+    addressLimit = 3,
 } = {}) => {
-    if (isProduction(env)) return false;
+    if (!isEnabled(env)) return false;
 
     let defaultServer;
     const horizonServer = () => getHorizonServer()
         || (defaultServer ??= new Horizon.Server(env.DEV_FUND_HORIZON_URL || env.HORIZON_URL || TESTNET_HORIZON_URL));
 
-    app.post('/api/dev/fund', async (req, res) => {
-        // Checked again per request, so flipping NODE_ENV can never expose the faucet
-        if (isProduction(process.env) || isProduction(env)) return res.status(404).json({ error: 'Not found' });
-        if (env.STELLAR_NETWORK_PASSPHRASE && env.STELLAR_NETWORK_PASSPHRASE !== Networks.TESTNET) {
-            return res.status(403).json({ error: 'Dev funding is only available on the Stellar testnet', code: 'not_testnet' });
-        }
+    const ipLimiter = createRateLimiter({
+        name: 'dev-faucet-ip',
+        store,
+        windowMs,
+        limit: ipLimit,
+        keyGenerator: (req) => req.ip,
+        message: 'Too many faucet requests from this IP, please retry later',
+    });
+    const addressLimiter = createRateLimiter({
+        name: 'dev-faucet-address',
+        store,
+        windowMs,
+        limit: addressLimit,
+        keyGenerator: (req) => req.body?.public_key,
+        message: 'Too many faucet requests for this address, please retry later',
+    });
+    app.locals.devFaucetRateLimiters = { ip: ipLimiter, address: addressLimiter };
 
+    app.post('/api/dev/fund', ipLimiter, addressLimiter, async (req, res) => {
+        if (isProduction(process.env) || !isEnabled(env)) return res.status(404).json({ error: 'Not found' });
         const parsed = fundRequestSchema.safeParse(req.body || {});
         if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i) => i.message).join(', ') });
-        const { public_key: publicKey, secret_key: secretKey, trustline } = parsed.data;
+        const { public_key: publicKey, trustline } = parsed.data;
 
         try {
-            let keypair = null;
-            let generated = false;
-            if (secretKey) {
-                try {
-                    keypair = Keypair.fromSecret(secretKey);
-                } catch {
-                    return res.status(400).json({ error: 'secret_key must be a valid Stellar secret seed (S...)', code: 'invalid_secret_key' });
-                }
-                if (publicKey && publicKey !== keypair.publicKey()) {
-                    return res.status(400).json({ error: 'public_key does not match secret_key', code: 'key_mismatch' });
-                }
-            } else if (!publicKey) {
-                keypair = Keypair.random();
-                generated = true;
-            }
-            const accountId = keypair ? keypair.publicKey() : publicKey;
-
-            const funding = await fundTestnetAccount(accountId, {
+            const funding = await fundTestnetAccount(publicKey, {
                 friendbotUrl: env.DEV_FRIENDBOT_URL || TESTNET_FRIENDBOT_URL,
                 fetchImpl: getFetch() || globalThis.fetch,
             });
 
-            let trustlineResult = { skipped: true, reason: 'trustline not requested' };
-            if (trustline && keypair) {
-                trustlineResult = await ensureUsdcTrustline(keypair, {
+            const trustlineResult = trustline
+                ? await prepareUsdcTrustline(publicKey, {
                     server: horizonServer(),
                     issuer: env.DEV_USDC_ISSUER || TESTNET_USDC_ISSUER,
-                });
-            } else if (trustline) {
-                trustlineResult = { skipped: true, reason: 'secret_key is required to sign the USDC trustline' };
-            }
+                })
+                : { skipped: true, reason: 'trustline not requested' };
 
             res.status(200).json({
-                public_key: accountId,
-                // Only ever returned for a keypair generated by this call, on testnet, outside production
-                ...(generated ? { secret_key: keypair.secret() } : {}),
+                public_key: publicKey,
                 funding,
                 trustline: trustlineResult,
             });
@@ -218,6 +217,6 @@ module.exports = {
     TESTNET_USDC_ISSUER,
     DevFundingError,
     fundTestnetAccount,
-    ensureUsdcTrustline,
+    prepareUsdcTrustline,
     registerDevFundingRoutes,
 };

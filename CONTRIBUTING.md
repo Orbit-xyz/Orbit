@@ -23,7 +23,7 @@ Thanks for your interest in Orbit. This guide covers how to pick up an issue, se
 | `area: backend` | Merchant API (`apps/backend`) |
 | `area: frontend` | Next.js app (`apps/frontend`) |
 | `area: widget` | Checkout widget (`packages/checkout-widget`) |
-| `area: docs` | Documentation (`Docs/`, READMEs, docs site) |
+| `area: docs` | Documentation (`docs/`, READMEs, docs site) |
 | `area: ci` | Build, test and release tooling |
 | `security` | Affects funds, keys or access control |
 
@@ -37,10 +37,10 @@ apps/backend/               Merchant API (Express + Supabase + Stellar SDK)
 apps/frontend/              Landing page and merchant dashboard (Next.js)
 packages/checkout-widget/   Embeddable checkout widget (React + Vite)
 scripts/                    Testnet deploy and end-to-end flow scripts
-Docs/                       Architecture, spec and product docs
+docs/                       Architecture, spec and product docs
 ```
 
-See [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) for how the pieces fit together.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit together.
 
 ---
 
@@ -50,7 +50,9 @@ See [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) for how the pieces fit together
 
 - Rust (stable) with the `wasm32v1-none` target: `rustup target add wasm32v1-none`
 - [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli)
-- Node.js 18+ and npm 9+
+- Node.js 22 (the version in [`.nvmrc`](.nvmrc), which CI also uses) and npm 10+.
+  With nvm: `nvm use`; with fnm: `fnm use`. Every package declares `engines.node`,
+  so npm warns when another major is active.
 
 ### Contract
 
@@ -80,6 +82,56 @@ node index.js        # http://localhost:3001
 ```
 
 Create the tables by running `apps/backend/schema.sql` in your Supabase project. Never commit `.env` or any secret key.
+
+### End-to-End Tests
+
+The E2E harness is being rebuilt to exercise payment and subscription flows against a local Stellar network and database. The current default run is an infrastructure smoke check only.
+
+#### Prerequisites
+
+- Docker and Docker Compose
+- Node.js 22+
+
+#### Running locally
+
+```bash
+# Install the locked dependencies
+npm ci
+
+# Run E2E tests (sets up and tears down containers automatically)
+npm run test:e2e
+
+# View detailed logs
+npm run test:e2e -- --verbose
+```
+
+The current harness provisions PostgreSQL and Stellar Quickstart, then runs an
+infrastructure smoke check by default. It is not yet an end-to-end test of the
+API, contracts, workers, or webhooks. The older opt-in suite writes expected
+results directly to database tables and must not be treated as behavioral
+coverage. It requires `E2E_SUPABASE_URL` (an HTTP endpoint) and
+`E2E_SUPABASE_SERVICE_ROLE_KEY`; do not point it at a database containing real
+data. A full end-to-end run still needs PostgREST/Supabase provisioning and a
+real worker/signing service, plus application-level transaction scenarios.
+
+Startup now uses unique containers and loopback-only dynamically allocated
+ports. It fails on database migration errors, waits for the Stellar RPC
+health endpoint, and provisions a locally deployed contract and test asset.
+Build the contract WASM with `cargo build --locked --target wasm32v1-none --release`
+in `contracts/soroban` before running the harness. Setup applies the base
+section of `apps/backend/schema.sql` and then runs the numbered migrations,
+failing immediately if any SQL fails. This bootstrap has not yet been verified
+against the complete migration sequence.
+
+#### CI/CD
+
+The E2E test suite runs on PRs that touch:
+- `contracts/`
+- `apps/backend/`
+- `packages/contract-sdk/`
+- `e2e/`
+
+See `.github/workflows/e2e-tests.yml` for the workflow configuration.
 
 ### Checkout widget
 

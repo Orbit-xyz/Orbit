@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { sendServerError } = require('./server-error');
 const { z } = require('zod');
 const { StrKey } = require('@stellar/stellar-sdk');
 
@@ -15,15 +16,59 @@ const { StrKey } = require('@stellar/stellar-sdk');
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12; // 96 bits recommended for GCM
 const AUTH_TAG_LENGTH = 16; // 128 bits
+const MIN_SECRET_LENGTH = 32;
+const DEV_SECRET_BYTES = 32;
+
+const DEV_SECRETS = new Map();
+
+function isProduction() {
+    return process.env.NODE_ENV === 'production';
+}
+
+function resolveSecret({ name, aliases = [], purpose }) {
+    const names = [name, ...aliases];
+    for (const n of names) {
+        const value = process.env[n];
+        if (value && value.trim()) {
+            if (value.trim().length < MIN_SECRET_LENGTH) {
+                throw new Error(`${n} must be at least ${MIN_SECRET_LENGTH} characters`);
+            }
+            return { value: value.trim(), keyId: `${n}:sha256:${crypto.createHash('sha256').update(value.trim()).digest('hex').slice(0, 12)}` };
+        }
+    }
+    if (isProduction()) {
+        throw new Error(`${name} is required in production (${purpose})`);
+    }
+    if (!DEV_SECRETS.has(name)) {
+        DEV_SECRETS.set(name, crypto.randomBytes(DEV_SECRET_BYTES).toString('hex'));
+    }
+    const value = DEV_SECRETS.get(name);
+    return { value, keyId: `dev:${name}` };
+}
+
+function getMasterKeyMaterial() {
+    return resolveSecret({
+        name: 'PRIVACY_MASTER_KEY',
+        aliases: ['PII_ENCRYPTION_MASTER_KEY'],
+        purpose: 'encrypts per-subject data encryption keys',
+    });
+}
+
+function getComplianceSigningMaterial() {
+    return resolveSecret({
+        name: 'PRIVACY_COMPLIANCE_SIGNING_SECRET',
+        purpose: 'signs tamper-evident erasure certificates',
+    });
+}
 
 // Master Key derivation (KEK - Key Encryption Key)
 function getMasterKey() {
-    const rawKey = process.env.PRIVACY_MASTER_KEY || process.env.PII_ENCRYPTION_MASTER_KEY || 'orbit_default_secure_kek_material_2026';
+    const rawKey = getMasterKeyMaterial().value;
     return crypto.createHash('sha256').update(rawKey).digest();
 }
 
 function getComplianceSigningSecret() {
-    return process.env.PRIVACY_COMPLIANCE_SIGNING_SECRET || process.env.PRIVACY_MASTER_KEY || 'orbit_compliance_seal_secret_2026';
+    return getComplianceSigningMaterial().value;
 }
 
 /**
@@ -36,7 +81,7 @@ function generateUserDek() {
 /**
  * Encrypts a DEK using the Master KEK.
  */
-function encryptDek(dek, masterKey = getMasterKey()) {
+function encryptDek(dek, masterKey = getMasterKey(), keyId = getMasterKeyMaterial().keyId) {
     const iv = crypto.randomBytes(IV_LENGTH);
     const cipher = crypto.createCipheriv(ALGORITHM, masterKey, iv);
     const encrypted = Buffer.concat([cipher.update(dek), cipher.final()]);
@@ -45,6 +90,7 @@ function encryptDek(dek, masterKey = getMasterKey()) {
         encryptedDek: encrypted.toString('hex'),
         iv: iv.toString('hex'),
         authTag: authTag.toString('hex'),
+        keyId,
     };
 }
 
@@ -131,14 +177,15 @@ async function getOrCreateUserDek(supabase, merchantId, customerWallet) {
         if (existing.status === 'shredded' || !existing.encrypted_dek) {
             return null; // Key was permanently shredded
         }
-        return decryptDek(existing.encrypted_dek, existing.iv, existing.auth_tag);
+        const dek = decryptDek(existing.encrypted_dek, existing.iv, existing.auth_tag);
+        return dek;
     }
 
     // Generate new DEK and encrypt with KEK
     const newDek = generateUserDek();
-    const { encryptedDek, iv, authTag } = encryptDek(newDek);
+    const { encryptedDek, iv, authTag, keyId } = encryptDek(newDek);
 
-    await supabase.from('user_encryption_keys').insert({
+    const baseRow = {
         merchant_id: merchantId,
         subject_hash: subjectHash,
         encrypted_dek: encryptedDek,
@@ -146,9 +193,12 @@ async function getOrCreateUserDek(supabase, merchantId, customerWallet) {
         auth_tag: authTag,
         status: 'active',
         created_at: new Date().toISOString(),
-    }).catch(() => {
-        // Table may be absent in lightweight mock test environments
-    });
+    };
+    const { error: insertErr } = await supabase.from('user_encryption_keys').insert({ ...baseRow, key_id: keyId });
+    if (insertErr) {
+        // Fallback for schemas without key_id column / lightweight test envs
+        await supabase.from('user_encryption_keys').insert(baseRow).catch(() => {});
+    }
 
     return newDek;
 }
@@ -205,6 +255,11 @@ async function executeErasureRequest({
 }) {
     const subjectHash = computeSubjectHash(merchantId, customerWalletAddress);
     const pseudonym = computePseudonym(merchantId, customerWalletAddress);
+
+    // Purge survey text even on retries of older erasure certificates.
+    const { error: surveyError } = await supabase.from('churn_survey_responses').delete()
+        .eq('merchant_id', merchantId).eq('subscriber_wallet', customerWalletAddress);
+    if (surveyError) throw surveyError;
 
     // 1. Check idempotency: Return existing certificate if already shredded
     const { data: existingCert } = await supabase
@@ -294,6 +349,8 @@ async function executeErasureRequest({
         reason,
         shredded_at: shreddedAt,
         records_anonymized: counts,
+        kek_key_id: getMasterKeyMaterial().keyId,
+        signing_key_id: getComplianceSigningMaterial().keyId,
     };
 
     const signature = signCertificate(certificate);
@@ -362,7 +419,7 @@ function registerPrivacyRoutes(app, { getPrimarySupabase, authenticateMerchant }
             });
         } catch (err) {
             console.error('Error processing privacy erasure request:', err);
-            return res.status(500).json({ error: err.message || 'Privacy erasure request failed' });
+            return sendServerError(res, err, 'privacy erasure request');
         }
     });
 }

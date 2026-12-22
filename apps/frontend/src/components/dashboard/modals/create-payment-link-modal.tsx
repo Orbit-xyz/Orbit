@@ -1,23 +1,10 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
-import { ORBIT_API_URL, merchantRequestHeaders } from "@/lib/api";
+import { createPaymentLink, fetchPaymentLinkPlans, type ApiPaymentLink, type ApiPaymentLinkPlan } from "@/lib/api";
 
-interface Plan { id: string; name: string; usdc_amount: number; interval_seconds: number; currency?: string }
-export interface HostedLink {
-  id: string;
-  plan_id: string;
-  title: string;
-  cta_text: string;
-  accent_color: string;
-  redirect_url: string | null;
-  collect_email: boolean;
-  collect_discord: boolean;
-  active: boolean;
-  logo_url?: string | null;
-  headline?: string | null;
-  terms_url?: string | null;
-  plans?: Plan;
-}
+type Plan = ApiPaymentLinkPlan;
+/** A saved payment link, as returned by the Merchant API. */
+export type HostedLink = ApiPaymentLink;
 interface Props { isOpen: boolean; onClose: () => void; onCreateLink: (link: HostedLink) => void; }
 
 export function CreatePaymentLinkModal({ isOpen, onClose, onCreateLink }: Props) {
@@ -42,9 +29,8 @@ export function CreatePaymentLinkModal({ isOpen, onClose, onCreateLink }: Props)
   useEffect(() => {
     if (!isOpen) return;
     const controller = new AbortController();
-    fetch(`${ORBIT_API_URL}/payment-links/plans`, { headers: merchantRequestHeaders(), signal: controller.signal })
-      .then(async response => { if (!response.ok) throw new Error("Unable to load merchant plans. Connect a valid merchant API key."); return response.json(); })
-      .then((data: { plans: Plan[] }) => { setPlans(data.plans); setPlanId(previous => previous || data.plans[0]?.id || ""); })
+    fetchPaymentLinkPlans(controller.signal)
+      .then((items: Plan[]) => { setPlans(items); setPlanId(previous => previous || items[0]?.id || ""); })
       .catch(reason => { if (reason.name !== "AbortError") setError(reason.message); });
     return () => controller.abort();
   }, [isOpen]);
@@ -53,18 +39,21 @@ export function CreatePaymentLinkModal({ isOpen, onClose, onCreateLink }: Props)
   const currentPlan = plans.find(p => p.id === planId);
   const url = created && typeof window !== "undefined" ? `${window.location.origin}/pay/${created.id}` : "";
 
+  // The API accepts only HTTPS for the redirect, logo and terms URLs.
   const validateUrl = (u: string, fieldName: string): boolean => {
     if (!u.trim()) return true;
+    let parsed: URL;
     try {
-      const parsed = new URL(u.trim());
-      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-        throw new Error(`${fieldName} must use http:// or https:// protocol.`);
-      }
-      return true;
+      parsed = new URL(u.trim());
     } catch {
       setError(`Invalid ${fieldName}. Please enter a valid URL.`);
       return false;
     }
+    if (parsed.protocol !== "https:") {
+      setError(`${fieldName} must start with https://.`);
+      return false;
+    }
+    return true;
   };
 
   const submit = async (event: FormEvent) => {
@@ -76,31 +65,20 @@ export function CreatePaymentLinkModal({ isOpen, onClose, onCreateLink }: Props)
 
     setWorking(true);
     try {
-      const response = await fetch(`${ORBIT_API_URL}/payment-links`, {
-        method: "POST",
-        headers: merchantRequestHeaders(),
-        body: JSON.stringify({
-          plan_id: planId,
-          title: title.trim(),
-          headline: headline.trim() || null,
-          logo_url: logoUrl.trim() || null,
-          terms_url: termsUrl.trim() || null,
-          cta_text: cta.trim(),
-          accent_color: accent,
-          redirect_url: redirect.trim() || null,
-          collect_email: email,
-          collect_discord: discord,
-        })
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Unable to save payment link");
-      const link: HostedLink = {
-        ...result.link,
-        logo_url: logoUrl.trim() || null,
+      const saved = await createPaymentLink({
+        plan_id: planId,
+        title: title.trim(),
         headline: headline.trim() || null,
+        logo_url: logoUrl.trim() || null,
         terms_url: termsUrl.trim() || null,
-        plans: currentPlan
-      };
+        cta_text: cta.trim(),
+        accent_color: accent,
+        redirect_url: redirect.trim() || null,
+        collect_email: email,
+        collect_discord: discord,
+      });
+      // The create response has no joined plan; attach the one that was picked.
+      const link: HostedLink = { ...saved, plans: saved.plans ?? currentPlan };
       onCreateLink(link);
       setCreated(link);
     } catch (reason) {
@@ -170,7 +148,7 @@ export function CreatePaymentLinkModal({ isOpen, onClose, onCreateLink }: Props)
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block text-xs font-semibold text-neutral-700">
                   Brand Logo URL
-                  <input type="url" placeholder="https://example.com/logo.png" value={logoUrl} onChange={e => { setLogoUrl(e.target.value); setPreviewImgError(false); }} className="mt-1 block w-full rounded-lg border border-black/10 p-2 text-xs" />
+                  <input type="url" pattern="https://.*" placeholder="https://example.com/logo.png" value={logoUrl} onChange={e => { setLogoUrl(e.target.value); setPreviewImgError(false); }} className="mt-1 block w-full rounded-lg border border-black/10 p-2 text-xs" />
                 </label>
 
                 <label className="block text-xs font-semibold text-neutral-700">
@@ -185,7 +163,7 @@ export function CreatePaymentLinkModal({ isOpen, onClose, onCreateLink }: Props)
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block text-xs font-semibold text-neutral-700">
                   Terms & Conditions URL
-                  <input type="url" placeholder="https://example.com/terms" value={termsUrl} onChange={e => setTermsUrl(e.target.value)} className="mt-1 block w-full rounded-lg border border-black/10 p-2 text-xs" />
+                  <input type="url" pattern="https://.*" placeholder="https://example.com/terms" value={termsUrl} onChange={e => setTermsUrl(e.target.value)} className="mt-1 block w-full rounded-lg border border-black/10 p-2 text-xs" />
                 </label>
 
                 <label className="block text-xs font-semibold text-neutral-700">

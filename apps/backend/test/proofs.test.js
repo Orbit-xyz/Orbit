@@ -42,6 +42,14 @@ describe('Privacy-Shielded Merkle Proof & MRR Attestation Engine (#167)', () => 
   ];
 
   describe('Merkle Tree Commitments', () => {
+    it('does not use hardcoded proof fallback secret in source', async () => {
+      const fs = await import('node:fs');
+      const src = fs.readFileSync(new URL('../proofs.js', import.meta.url), 'utf8');
+      const banned = ['orbit_zk_proof_attestation', 'secret_key_2026'].join('_');
+      expect(src).not.toContain(banned);
+      expect(src).toContain('PRIVACY_PROOF_SIGNING_SECRET');
+    });
+
     it('computes deterministic leaf hashes that conceal customer wallet addresses', () => {
       const leaf1 = hashSubscriberLeaf({
         merchantId,

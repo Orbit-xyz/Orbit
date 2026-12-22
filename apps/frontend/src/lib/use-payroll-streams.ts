@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { PayrollStream } from "@/components/dashboard/views/streaming-payroll-panel";
+import { ORBIT_API_URL, merchantRequestHeaders } from "@/lib/api";
 
 type FetchState =
   | { status: "idle" }
@@ -34,10 +35,13 @@ export function usePayrollStreams({
     const load = async () => {
       setState((prev) => (prev.status === "idle" ? { status: "loading" } : prev));
       try {
-        const res = await fetch("/api/payroll/streams", {
-          headers: { Authorization: `Bearer ${apiKey}` },
+        const res = await fetch(new URL("/payroll/streams", ORBIT_API_URL).toString(), {
+          headers: merchantRequestHeaders(),
         });
-        if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(body.error || `${res.status} ${res.statusText}`);
+        }
         const json = (await res.json()) as { streams: PayrollStream[] };
         if (!cancelled) setState({ status: "ok", streams: json.streams ?? [] });
       } catch (err) {

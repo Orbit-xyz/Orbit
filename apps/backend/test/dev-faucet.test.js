@@ -2,11 +2,10 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { createRequire } from 'module';
 import express from 'express';
 import request from 'supertest';
-import app from '../index.js';
 import {
   TESTNET_USDC_ISSUER,
   fundTestnetAccount,
-  ensureUsdcTrustline,
+  prepareUsdcTrustline,
   registerDevFundingRoutes,
 } from '../dev-faucet.js';
 
@@ -72,115 +71,139 @@ describe('fundTestnetAccount (#232)', () => {
   });
 });
 
-describe('ensureUsdcTrustline (#232)', () => {
-  it('submits a signed ChangeTrust for the testnet USDC asset', async () => {
+describe('prepareUsdcTrustline (#515)', () => {
+  it('returns an unsigned ChangeTrust transaction for the testnet USDC asset', async () => {
     const keypair = Keypair.random();
     const server = mockHorizon();
 
-    const result = await ensureUsdcTrustline(keypair, { server });
+    const result = await prepareUsdcTrustline(keypair.publicKey(), { server });
 
-    expect(result).toEqual({ created: true, alreadyExists: false, hash: 'trustline-hash', asset: `USDC:${TESTNET_USDC_ISSUER}` });
-    const [tx] = server.submitTransaction.mock.calls[0];
-    const decoded = TransactionBuilder.fromXDR(tx.toXDR(), Networks.TESTNET);
+    expect(result).toMatchObject({ created: true, alreadyExists: false, asset: `USDC:${TESTNET_USDC_ISSUER}` });
+    const decoded = TransactionBuilder.fromXDR(result.transaction_xdr, Networks.TESTNET);
     expect(decoded.source).toBe(keypair.publicKey());
     expect(decoded.operations).toHaveLength(1);
     expect(decoded.operations[0]).toMatchObject({ type: 'changeTrust', line: { code: 'USDC', issuer: TESTNET_USDC_ISSUER } });
-    expect(keypair.verify(decoded.hash(), decoded.signatures[0].signature.value)).toBe(true);
+    expect(decoded.signatures).toHaveLength(0);
+    expect(server.submitTransaction).not.toHaveBeenCalled();
   });
 
   it('is idempotent when the trustline already exists', async () => {
     const server = mockHorizon({ balances: [{ asset_type: 'credit_alphanum4', asset_code: 'USDC', asset_issuer: TESTNET_USDC_ISSUER, balance: '0' }] });
-    expect(await ensureUsdcTrustline(Keypair.random(), { server })).toMatchObject({ created: false, alreadyExists: true });
+    expect(await prepareUsdcTrustline(Keypair.random().publicKey(), { server })).toMatchObject({ created: false, alreadyExists: true });
     expect(server.submitTransaction).not.toHaveBeenCalled();
   });
 
   it('verifies the asset exists and the account is funded before submitting', async () => {
     const missingAsset = mockHorizon({ assetExists: false });
-    await expect(ensureUsdcTrustline(Keypair.random(), { server: missingAsset })).rejects.toMatchObject({ status: 404, code: 'asset_not_found' });
+    await expect(prepareUsdcTrustline(Keypair.random().publicKey(), { server: missingAsset })).rejects.toMatchObject({ status: 404, code: 'asset_not_found' });
     expect(missingAsset.loadAccount).not.toHaveBeenCalled();
 
     const unfunded = mockHorizon({ accountExists: false });
-    await expect(ensureUsdcTrustline(Keypair.random(), { server: unfunded })).rejects.toMatchObject({ status: 409, code: 'account_not_funded' });
+    await expect(prepareUsdcTrustline(Keypair.random().publicKey(), { server: unfunded })).rejects.toMatchObject({ status: 409, code: 'account_not_funded' });
     expect(unfunded.submitTransaction).not.toHaveBeenCalled();
   });
 });
 
 describe('POST /api/dev/fund (#232)', () => {
+  const testnetEnv = {
+    NODE_ENV: 'development',
+    ORBIT_ENABLE_DEV_FAUCET: 'true',
+    STELLAR_NETWORK_PASSPHRASE: Networks.TESTNET,
+  };
+  let apps = [];
+  const makeApp = (env = testnetEnv, options = {}) => {
+    const instance = express();
+    instance.use(express.json());
+    const registered = registerDevFundingRoutes(instance, { env, ...options });
+    apps.push(instance);
+    return { instance, registered };
+  };
+
   afterEach(() => {
-    delete app.locals.fetchImpl;
-    delete app.locals.devHorizonServer;
-    app.locals.rateLimiters.ip.reset();
+    for (const instance of apps) {
+      instance.locals.devFaucetRateLimiters?.ip.stop();
+      instance.locals.devFaucetRateLimiters?.address.stop();
+    }
+    apps = [];
   });
 
-  it('is not registered when NODE_ENV is production', async () => {
-    const prodApp = express();
-    prodApp.use(express.json());
-    expect(registerDevFundingRoutes(prodApp, { env: { NODE_ENV: 'production' } })).toBe(false);
-    expect((await request(prodApp).post('/api/dev/fund').send({})).status).toBe(404);
+  it('is not registered unless explicitly enabled outside production on testnet', async () => {
+    const disabled = makeApp({ NODE_ENV: 'development', STELLAR_NETWORK_PASSPHRASE: Networks.TESTNET });
+    expect(disabled.registered).toBe(false);
+    expect((await request(disabled.instance).post('/api/dev/fund').send({})).status).toBe(404);
+
+    const prod = makeApp({ ...testnetEnv, NODE_ENV: 'production' });
+    expect(prod.registered).toBe(false);
+    expect((await request(prod.instance).post('/api/dev/fund').send({})).status).toBe(404);
+
+    const publicNetwork = makeApp({ ...testnetEnv, STELLAR_NETWORK_PASSPHRASE: Networks.PUBLIC });
+    expect(publicNetwork.registered).toBe(false);
+    expect((await request(publicNetwork.instance).post('/api/dev/fund').send({})).status).toBe(404);
+
+    const unspecifiedNetwork = makeApp({ NODE_ENV: 'development', ORBIT_ENABLE_DEV_FAUCET: 'true' });
+    expect(unspecifiedNetwork.registered).toBe(false);
+    expect((await request(unspecifiedNetwork.instance).post('/api/dev/fund').send({})).status).toBe(404);
   });
 
   it('refuses requests if NODE_ENV becomes production after startup', async () => {
-    const devApp = express();
-    devApp.use(express.json());
     const fetchImpl = vi.fn();
-    registerDevFundingRoutes(devApp, { env: { NODE_ENV: 'development' }, getFetch: () => fetchImpl });
+    const { instance } = makeApp(testnetEnv, { getFetch: () => fetchImpl });
     const previous = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
     try {
-      expect((await request(devApp).post('/api/dev/fund').send({})).status).toBe(404);
+      expect((await request(instance).post('/api/dev/fund').send({ public_key: Keypair.random().publicKey() })).status).toBe(404);
       expect(fetchImpl).not.toHaveBeenCalled();
     } finally {
-      process.env.NODE_ENV = previous;
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
     }
   });
 
-  it('refuses to run against a non-testnet network', async () => {
-    const devApp = express();
-    devApp.use(express.json());
-    registerDevFundingRoutes(devApp, { env: { NODE_ENV: 'development', STELLAR_NETWORK_PASSPHRASE: Networks.PUBLIC } });
-    expect((await request(devApp).post('/api/dev/fund').send({})).status).toBe(403);
-  });
-
-  it('funds an account and adds the USDC trustline from its secret key', async () => {
+  it('funds the public address and returns an unsigned trustline transaction', async () => {
     const keypair = Keypair.random();
-    app.locals.fetchImpl = vi.fn(async () => reply(200, { hash: 'fund-hash' }));
-    app.locals.devHorizonServer = mockHorizon();
-
-    const res = await request(app).post('/api/dev/fund').send({ secret_key: keypair.secret() });
+    const fetchImpl = vi.fn(async () => reply(200, { hash: 'fund-hash' }));
+    const server = mockHorizon();
+    const { instance } = makeApp(testnetEnv, { getFetch: () => fetchImpl, getHorizonServer: () => server });
+    const res = await request(instance).post('/api/dev/fund').send({ public_key: keypair.publicKey() });
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({
+    expect(res.body).toMatchObject({
       public_key: keypair.publicKey(),
       funding: { funded: true, alreadyFunded: false, hash: 'fund-hash', attempts: 1 },
-      trustline: { created: true, alreadyExists: false, hash: 'trustline-hash', asset: `USDC:${TESTNET_USDC_ISSUER}` },
+      trustline: { created: true, alreadyExists: false, asset: `USDC:${TESTNET_USDC_ISSUER}` },
     });
+    const transaction = TransactionBuilder.fromXDR(res.body.trustline.transaction_xdr, Networks.TESTNET);
+    expect(transaction.signatures).toHaveLength(0);
     expect(res.body.secret_key).toBeUndefined();
+    expect(server.submitTransaction).not.toHaveBeenCalled();
   });
 
-  it('generates, funds and returns a fresh keypair when no key is given', async () => {
-    app.locals.fetchImpl = vi.fn(async () => reply(200, { hash: 'fund-hash' }));
-    app.locals.devHorizonServer = mockHorizon();
-
-    const res = await request(app).post('/api/dev/fund').send({});
-
-    expect(res.status).toBe(200);
-    expect(Keypair.fromSecret(res.body.secret_key).publicKey()).toBe(res.body.public_key);
-    expect(res.body.trustline.created).toBe(true);
-  });
-
-  it('funds a public key but skips the trustline it cannot sign, and validates input', async () => {
+  it('rejects secret-key fields and invalid public addresses without calling Friendbot', async () => {
     const publicKey = Keypair.random().publicKey();
-    app.locals.fetchImpl = vi.fn(async () => reply(200, { hash: 'fund-hash' }));
-    app.locals.devHorizonServer = mockHorizon();
+    const fetchImpl = vi.fn();
+    const { instance } = makeApp(testnetEnv, { getFetch: () => fetchImpl });
+    const secret = Keypair.random().secret();
 
-    const res = await request(app).post('/api/dev/fund').send({ public_key: publicKey });
-    expect(res.status).toBe(200);
-    expect(res.body.trustline).toEqual({ skipped: true, reason: 'secret_key is required to sign the USDC trustline' });
-    expect(app.locals.devHorizonServer.submitTransaction).not.toHaveBeenCalled();
+    expect((await request(instance).post('/api/dev/fund').send({ public_key: publicKey, secret_key: secret })).status).toBe(400);
+    expect((await request(instance).post('/api/dev/fund').send({ public_key: 'GBAD' })).status).toBe(400);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 
-    expect((await request(app).post('/api/dev/fund').send({ secret_key: 'SBAD' })).status).toBe(400);
-    expect((await request(app).post('/api/dev/fund').send({ public_key: 'GBAD' })).status).toBe(400);
-    const mismatch = await request(app).post('/api/dev/fund').send({ public_key: publicKey, secret_key: Keypair.random().secret() });
-    expect(mismatch.body.code).toBe('key_mismatch');
+  it('limits requests independently by IP and public address', async () => {
+    const fetchImpl = vi.fn(async () => reply(200, { hash: 'fund-hash' }));
+    const { instance: addressApp } = makeApp(testnetEnv, {
+      getFetch: () => fetchImpl,
+      addressLimit: 1,
+    });
+    const publicKey = Keypair.random().publicKey();
+    expect((await request(addressApp).post('/api/dev/fund').send({ public_key: publicKey, trustline: false })).status).toBe(200);
+    expect((await request(addressApp).post('/api/dev/fund').send({ public_key: publicKey, trustline: false })).status).toBe(429);
+
+    const { instance: ipApp } = makeApp(testnetEnv, {
+      getFetch: () => fetchImpl,
+      ipLimit: 1,
+    });
+    expect((await request(ipApp).post('/api/dev/fund').send({ public_key: Keypair.random().publicKey(), trustline: false })).status).toBe(200);
+    expect((await request(ipApp).post('/api/dev/fund').send({ public_key: Keypair.random().publicKey(), trustline: false })).status).toBe(429);
   });
 });

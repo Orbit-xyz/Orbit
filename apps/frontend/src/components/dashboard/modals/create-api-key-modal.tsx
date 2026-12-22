@@ -3,47 +3,58 @@
 import { useState } from "react";
 import { X, Key, Check, Copy, AlertTriangle, ShieldCheck } from "lucide-react";
 import { ApiKeyRecord } from "../dashboard-types";
+import { API_KEY_SCOPES, type ApiKeyScope } from "@/lib/api";
 
 interface CreateApiKeyModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onCreateKey: (key: ApiKeyRecord) => void;
+  onCreateKey: (input: { name: string; environment: "test" | "live"; scopes: ApiKeyScope[] }) => Promise<ApiKeyRecord>;
+  demoMode?: boolean;
 }
 
-export function CreateApiKeyModal({ isOpen, onClose, onCreateKey }: CreateApiKeyModalProps) {
+export function CreateApiKeyModal({ isOpen, onClose, onCreateKey, demoMode = false }: CreateApiKeyModalProps) {
   const [step, setStep] = useState<1 | 2>(1);
-  const [scopes, setScopes] = useState<string[]>(["subscribers:read"]);
-  const availableScopes = ["pull:execute", "plans:write", "subscribers:read", "webhooks:admin"];
+  const [scopes, setScopes] = useState<ApiKeyScope[]>(["subscribers:read"]);
+  const availableScopes = API_KEY_SCOPES;
   const [keyName, setKeyName] = useState("");
   const [environment, setEnvironment] = useState<"test" | "live">("live");
   const [generatedKey, setGeneratedKey] = useState<ApiKeyRecord | null>(null);
   const [copied, setCopied] = useState(false);
+  const [isCreating, setIsCreating] = useState(false);
+  const [error, setError] = useState("");
 
   if (!isOpen) return null;
 
-  const handleGenerate = (e: React.FormEvent) => {
+  const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!keyName.trim() || scopes.length === 0) return;
-
-    const randomSuffix = Array.from(crypto.getRandomValues(new Uint8Array(24)), (byte) => byte.toString(16).padStart(2, "0")).join("");
-
-    const prefix = environment === "live" ? "orb_live" : "orb_test";
-    const fullKey = `${prefix}_${randomSuffix}`;
-
-    const newKeyRecord: ApiKeyRecord = {
-      id: `key_${crypto.randomUUID()}`,
-      name: keyName.trim(),
-      keyPrefix: `${prefix}_...${randomSuffix.slice(-4)}`,
-      fullKeyPreview: fullKey,
-      environment,
-      scopes,
-      lastUsed: "Never",
-      createdAt: new Date().toISOString(),
-    };
-
-    onCreateKey(newKeyRecord);
-    setGeneratedKey(newKeyRecord);
-    setStep(2);
+    setIsCreating(true);
+    setError("");
+    try {
+      let newKeyRecord: ApiKeyRecord;
+      if (demoMode) {
+        const randomSuffix = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const prefix = environment === "live" ? "orb_live" : "orb_test";
+        newKeyRecord = {
+          id: `key_${crypto.randomUUID()}`,
+          name: keyName.trim(),
+          keyPrefix: `${prefix}_${randomSuffix.slice(0, 4)}`,
+          fullKeyPreview: `${prefix}_${randomSuffix}`,
+          environment,
+          scopes,
+          lastUsed: "Never",
+          createdAt: new Date().toISOString(),
+        };
+      } else {
+        newKeyRecord = await onCreateKey({ name: keyName.trim(), environment, scopes });
+      }
+      setGeneratedKey(newKeyRecord);
+      setStep(2);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not create API key");
+    } finally {
+      setIsCreating(false);
+    }
   };
 
   const resetAndClose = () => {
@@ -53,6 +64,7 @@ export function CreateApiKeyModal({ isOpen, onClose, onCreateKey }: CreateApiKey
     setScopes(["subscribers:read"]);
     setGeneratedKey(null);
     setCopied(false);
+    setError("");
     onClose();
   };
 
@@ -150,7 +162,8 @@ export function CreateApiKeyModal({ isOpen, onClose, onCreateKey }: CreateApiKey
               </div>
             </div>
 
-            <fieldset className="rounded-lg border border-black/10 p-3"><legend className="text-xs font-semibold">Permission scopes</legend><div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{availableScopes.map(scope => <label key={scope} className="flex gap-2 items-center text-xs"><input type="checkbox" checked={scopes.includes(scope)} onChange={e => setScopes(prev => e.target.checked ? [...prev, scope] : prev.filter(item => item !== scope))} />{scope}</label>)}</div><p className="text-xs text-amber-700 mt-2">Scopes are saved as UI metadata; backend enforcement is required before these keys can safely grant access.</p></fieldset>
+            <fieldset className="rounded-lg border border-black/10 p-3"><legend className="text-xs font-semibold">Permission scopes</legend><div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{availableScopes.map(scope => <label key={scope} className="flex gap-2 items-center text-xs"><input type="checkbox" checked={scopes.includes(scope)} onChange={e => setScopes(prev => e.target.checked ? [...prev, scope] : prev.filter(item => item !== scope))} />{scope}</label>)}</div><p className="text-xs text-neutral-500 mt-2">These scopes are enforced by the Merchant API. Select only what this integration needs.</p></fieldset>
+            {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
             <div className="p-3.5 rounded-lg bg-neutral-50 border border-black/5 text-xs text-neutral-600 flex items-start gap-2.5">
               <ShieldCheck size={16} className="text-black shrink-0 mt-0.5" />
               <div>
@@ -169,10 +182,10 @@ export function CreateApiKeyModal({ isOpen, onClose, onCreateKey }: CreateApiKey
               </button>
               <button
                 type="submit"
-                disabled={scopes.length === 0}
+                disabled={scopes.length === 0 || isCreating}
                 className="button button-primary text-xs h-9 px-4"
               >
-                Generate Secret Key
+                {isCreating ? "Creating…" : "Generate Secret Key"}
               </button>
             </div>
           </form>

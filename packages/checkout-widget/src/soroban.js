@@ -1,4 +1,5 @@
 import {
+  Account,
   Address,
   Asset,
   BASE_FEE,
@@ -20,18 +21,34 @@ export class PendingTransactionError extends Error {
   }
 }
 
-export const pollTransaction = async (server, hash, { onProgress, timeoutMs = 60000 } = {}) => {
+// Waits for a submitted transaction. Only a FAILED result is a failure: an RPC error
+// or running out of time means "not known yet" (PendingTransactionError), and the
+// ledger is checked once more before giving up, so a confirmed payment is never
+// reported as failed or timed out (#502).
+export const pollTransaction = async (server, hash, { onProgress, timeoutMs = 60000, wait = sleep } = {}) => {
   const startedAt = Date.now();
   let attempt = 0;
-  while (Date.now() - startedAt < timeoutMs) {
-    const result = await server.getTransaction(hash);
+  const check = async () => {
+    let result;
+    try {
+      result = await server.getTransaction(hash);
+    } catch {
+      return null; // network or RPC hiccup: the transaction may still land
+    }
     if (result.status === 'SUCCESS') return result;
     if (result.status === 'FAILED') throw new Error('Stellar rejected this transaction. Check the transaction details and try again.');
+    return null;
+  };
+  while (Date.now() - startedAt < timeoutMs) {
+    const result = await check();
+    if (result) return result;
     const elapsed = Math.min(timeoutMs, Date.now() - startedAt);
     onProgress?.({ elapsedMs: elapsed, remainingMs: Math.max(0, timeoutMs - elapsed), attempt });
-    await sleep(Math.min(attempt + 1, 3) * 1000);
+    await wait(Math.min(attempt + 1, 3) * 1000);
     attempt += 1;
   }
+  const last = await check();
+  if (last) return last;
   throw new PendingTransactionError(hash);
 };
 
@@ -68,11 +85,14 @@ const buildPlanTransactions = ({ account, address, merchantAddress, amount, inte
   const ledgersPerCycle = Math.ceil(Number(intervalSeconds) / 5);
   const liveUntilLedger = Number(ledgerSequence) + Math.max(120960, ledgersPerCycle * billingCycles + 120960);
   const token = new Contract(tokenContractId);
+  const vaultAccount = new Account(address, account.sequenceNumber());
   const approve = new TransactionBuilder(account, { fee: baseFee, networkPassphrase })
     .addOperation(token.call('approve', Address.fromString(address).toScVal(), Address.fromString(orbitContractId).toScVal(), nativeToScVal(allowance, { type: 'i128' }), nativeToScVal(liveUntilLedger, { type: 'u32' })))
     .setTimeout(60)
     .build();
-  const createVault = new TransactionBuilder(account, { fee: baseFee, networkPassphrase })
+  // Building a transaction advances its account's sequence. The vault is signed after the approval
+  // confirms and the account is reloaded, so it takes the next number too, not the one after.
+  const createVault = new TransactionBuilder(vaultAccount, { fee: baseFee, networkPassphrase })
     .addOperation(new Contract(orbitContractId).call('create_vault', Address.fromString(address).toScVal(), Address.fromString(merchantAddress).toScVal(), Address.fromString(tokenContractId).toScVal(), nativeToScVal(BigInt(amount), { type: 'i128' }), nativeToScVal(BigInt(intervalSeconds), { type: 'u64' })))
     .setTimeout(60)
     .build();
@@ -197,7 +217,8 @@ export async function preflightPlan({ wallet, address, merchantAddress, amount, 
   const transactions = buildPlanTransactions({ account, address, merchantAddress, amount, intervalSeconds, orbitContractId, tokenContractId, networkPassphrase, ledgerSequence: ledger.sequence, billingCycles, baseFee });
   const [balanceResult, approveSimulation, vaultSimulation] = await Promise.all([simulate(server, makeBalanceTransaction(account, tokenContractId, address, networkPassphrase)), simulate(server, transactions.approve), simulate(server, transactions.createVault)]);
   const usdcBalance = BigInt(scValToNative(balanceResult.result.retval));
-  const xlmBalance = BigInt(account.balance || 0);
+  // getAccount returns only the sequence number, so read the balance from the account entry
+  const xlmBalance = BigInt((await server.getAccountEntry(address)).balance);
   const approveFee = BigInt(approveSimulation.minResourceFee || approveSimulation.result?.minResourceFee || baseFee);
   const vaultFee = BigInt(vaultSimulation.minResourceFee || vaultSimulation.result?.minResourceFee || baseFee);
   const estimatedFeeStroops = approveFee + vaultFee;

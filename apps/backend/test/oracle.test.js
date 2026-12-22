@@ -1,14 +1,17 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import { Keypair, StrKey, Account, Networks, TransactionBuilder } from '@stellar/stellar-sdk';
+import { createRequire } from 'node:module';
+import { Keypair, StrKey, Account, Networks, TransactionBuilder, xdr, nativeToScVal } from '@stellar/stellar-sdk';
 import app from '../index.js';
-import { makeApiKey } from './helpers.js';
+import { makeApiKey, makeWalletProof, stubVerifiedVault } from './helpers.js';
 import {
   SUPPORTED_PAIRS,
   USDC_DECIMALS,
   SLIPPAGE_TOLERANCE_BPS,
   RATE_SOURCE,
   SlippageError,
+  MAX_RATE_AGE_SECONDS,
+  rateAgeSeconds,
   RateUnavailableError,
   isFiatCurrency,
   fetchFeedRates,
@@ -21,11 +24,20 @@ import {
   getSupportedRates,
   startOracleWorker,
 } from '../oracle.js';
+// Vault verification (#498) is covered in subscription-vault.test.js; here it passes
+let unstubVault;
+beforeAll(() => { unstubVault = stubVerifiedVault(app); });
+afterAll(() => unstubVault());
 
 const validMerchantId = '7f8b9a10-b2c3-4d5e-a6f7-112233445566';
 const validPlanId = 'e0b8e99b-5136-4d1d-9351-91a5db4fb056';
 const validSubscriptionId = '4a7f2e18-6c51-41b9-9cf3-90d1bf379b32';
 const validStellarAddress = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+
+const vaultScVal = (amount) => xdr.ScVal.scvMap([
+  new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('amount_per_interval'), val: nativeToScVal(BigInt(amount), { type: 'i128' }) }),
+  new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('interval_seconds'), val: nativeToScVal(2592000n, { type: 'u64' }) }),
+]);
 
 // CoinGecko reports fiat per USDC; the oracle stores the inverse
 const feedBody = { 'usd-coin': { usd: 0.98, eur: 0.92 } };
@@ -36,7 +48,8 @@ const feedResponse = (body = feedBody) => ({
 });
 const okFeedFetch = () => vi.fn().mockImplementation(async () => feedResponse());
 
-const rateRow = (base, rate, fetchedAt = '2026-10-01T00:00:00.000Z') => ({
+// Recently fetched unless a test says otherwise
+const rateRow = (base, rate, fetchedAt = new Date().toISOString()) => ({
   base_currency: base,
   quote_currency: 'USDC',
   rate,
@@ -70,6 +83,8 @@ const makeSupabase = ({ rows = {}, singles = {}, errors = {} } = {}) => {
       update: vi.fn(() => q),
       delete: vi.fn(() => q),
       eq: vi.fn(() => q),
+      is: vi.fn(() => q),
+      gt: vi.fn(() => q),
       gte: vi.fn(() => q),
       lte: vi.fn(() => q),
       order: vi.fn(() => q),
@@ -460,7 +475,7 @@ describe('getSupportedRates', () => {
   it('enumerates the pairs from the cache without a feed call', async () => {
     const supabase = makeSupabase({
       rows: {
-        exchange_rates: [rateRow('USD', 1.05), rateRow('EUR', 1.09, '2026-10-01T01:00:00.000Z')],
+        exchange_rates: [rateRow('USD', 1.05, '2026-10-01T00:00:00.000Z'), rateRow('EUR', 1.09, '2026-10-01T01:00:00.000Z')],
       },
     });
     const fetchMock = okFeedFetch();
@@ -507,7 +522,7 @@ describe('route: GET /rates', () => {
     apiKey = makeApiKey({ merchantId: validMerchantId, walletAddress: validStellarAddress });
     supabase = makeSupabase({
       singles: { api_keys: apiKey.row },
-      rows: { exchange_rates: [rateRow('USD', 1.05), rateRow('EUR', 1.09, '2026-10-01T02:00:00.000Z')] },
+      rows: { exchange_rates: [rateRow('USD', 1.05, '2026-10-01T00:00:00.000Z'), rateRow('EUR', 1.09, '2026-10-01T02:00:00.000Z')] },
     });
     app.locals.supabase = supabase;
     app.locals.rateLimiters.ip.reset();
@@ -702,10 +717,14 @@ describe('route: POST /subscriptions (quote capture)', () => {
     app.locals.rateLimiters.apiKey.reset();
   };
 
-  const subscribe = () =>
-    request(app)
+  const customer = Keypair.random();
+  const subscribe = async () => {
+    const { proof, row } = await makeWalletProof(customer, validPlanId);
+    supabase.singles.customer_portal_challenges = row;
+    return request(app)
       .post('/subscriptions')
-      .send({ plan_id: validPlanId, customer_wallet_address: validStellarAddress });
+      .send({ plan_id: validPlanId, customer_wallet_address: customer.publicKey(), wallet_proof: proof });
+  };
 
   const insertedSubscription = () => supabase.queries.subscriptions.insert.mock.calls[0][0][0];
 
@@ -781,6 +800,13 @@ describe('route: POST /trigger-pull (oracle pricing)', () => {
     mockServer = {
       getAccount: vi.fn().mockResolvedValue(new Account(merchantKeypair.publicKey(), '1')),
       prepareTransaction: vi.fn().mockImplementation(async (tx) => tx),
+      simulateTransaction: vi.fn().mockImplementation(async () => {
+        const current = supabase.singles.subscriptions;
+        const amount = current?.plans?.currency === 'USD'
+          ? Math.round(Number(current.plans.price_amount) * Number(current.quoted_rate || 1) * 10 ** USDC_DECIMALS)
+          : Number(current?.plans?.usdc_amount || 0);
+        return { result: { retval: vaultScVal(amount) } };
+      }),
     };
 
     app.locals.supabase = supabase;
@@ -824,6 +850,35 @@ describe('route: POST /trigger-pull (oracle pricing)', () => {
 
     expect(res.status).toBe(200);
     expect(supabase.queries.subscriptions.update).toHaveBeenCalledWith({ quoted_rate: 1.05 });
+  });
+
+  it('refreshes a rate older than the limit before pricing the pull (#532)', async () => {
+    app.locals.supabase = supabase = makeSupabase({
+      singles: { api_keys: apiKey.row, subscriptions: fiatSubscription() },
+      rows: { exchange_rates: [rateRow('USD', 1.05, '2026-01-01T00:00:00.000Z')] },
+    });
+    app.locals.fetchImpl = vi.fn().mockImplementation(async () => feedResponse({ 'usd-coin': { usd: 0.96, eur: 0.92 } }));
+
+    const res = await trigger();
+
+    expect(res.status).toBe(200);
+    expect(res.body.rate).toBeCloseTo(1 / 0.96, 10);
+    expect(res.body.rate_age_seconds).toBeLessThan(5);
+    expect(res.body.rate_fetched_at).toBeTruthy();
+  });
+
+  it('refuses the pull when the rate is too old and the feed is down (#532)', async () => {
+    app.locals.supabase = supabase = makeSupabase({
+      singles: { api_keys: apiKey.row, subscriptions: fiatSubscription() },
+      rows: { exchange_rates: [rateRow('USD', 1.05, '2026-01-01T00:00:00.000Z')] },
+    });
+    app.locals.fetchImpl = vi.fn().mockRejectedValue(new Error('feed down'));
+
+    const res = await trigger();
+
+    expect(res.status).toBe(503);
+    expect(res.body.error).toMatch(/older than 900 seconds/);
+    expect(mockServer.getAccount).not.toHaveBeenCalled();
   });
 
   it('rejects with 409 when the rate moved beyond the slippage tolerance', async () => {
@@ -927,6 +982,13 @@ describe('route: POST /submit-pull (settled amount webhook)', () => {
     mockServer = {
       getAccount: vi.fn().mockResolvedValue(new Account(merchantKeypair.publicKey(), '1')),
       prepareTransaction: vi.fn().mockImplementation(async (tx) => tx),
+      simulateTransaction: vi.fn().mockImplementation(async () => {
+        const current = supabase.singles.subscriptions;
+        const amount = current?.plans?.currency === 'USD'
+          ? Math.round(Number(current.plans.price_amount) * Number(current.quoted_rate || 1) * 10 ** USDC_DECIMALS)
+          : Number(current?.plans?.usdc_amount || 0);
+        return { result: { retval: vaultScVal(amount) } };
+      }),
       sendTransaction: vi.fn().mockResolvedValue({ status: 'PENDING', hash: 'deadbeef' }),
       getTransaction: vi.fn().mockResolvedValue({ status: 'SUCCESS' }),
     };
@@ -990,5 +1052,57 @@ describe('route: POST /submit-pull (settled amount webhook)', () => {
     expect(delivery).toBeTruthy();
     const payload = JSON.parse(delivery[1].body);
     expect(payload.amount).toBe(0); // fiat plan with usdc_amount 0 and no cached rate
+  });
+});
+
+describe('rate age limit for billing (#532)', () => {
+  const plan = { currency: 'USD', price_amount: 20 };
+  const secondsAgo = (seconds) => new Date(Date.now() - seconds * 1000).toISOString();
+  const cachedAt = (fetchedAt) => makeSupabase({ rows: { exchange_rates: [rateRow('USD', 1.05, fetchedAt)] } });
+  const feedDown = () => vi.fn().mockRejectedValue(new Error('feed down'));
+
+  it('defaults to 15 minutes', () => {
+    expect(MAX_RATE_AGE_SECONDS).toBe(900);
+    expect(rateAgeSeconds(null)).toBeNull();
+    expect(rateAgeSeconds('not a date')).toBeNull();
+  });
+
+  it('uses a cached rate inside the limit and reports its age', async () => {
+    const fetchImpl = okFeedFetch();
+    const quote = await quoteUsdcAmount({ supabase: cachedAt(secondsAgo(600)), plan, fetchImpl });
+
+    expect(quote.rate).toBe(1.05);
+    expect(quote.rate_age_seconds).toBeGreaterThanOrEqual(600);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['too old', secondsAgo(901)],
+    ['undated', null],
+    ['badly dated', 'yesterday'],
+  ])('refuses a %s rate when the feed cannot be reached', async (_label, fetchedAt) => {
+    await expect(
+      quoteUsdcAmount({ supabase: cachedAt(fetchedAt), plan, fetchImpl: feedDown() })
+    ).rejects.toThrow(RateUnavailableError);
+  });
+
+  it('refuses a stale rate without trying the feed when the network is not allowed', async () => {
+    const fetchImpl = okFeedFetch();
+    await expect(
+      quoteUsdcAmount({ supabase: cachedAt(secondsAgo(3600)), plan, fetchImpl, allowNetwork: false })
+    ).rejects.toThrow(/older than 900 seconds/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('counts stale rates for alerting', async () => {
+    // require() so this is the same instance oracle.js records into
+    const { businessRegistry } = createRequire(import.meta.url)('../health-metrics.js');
+    const count = async () => {
+      const metric = await businessRegistry.getSingleMetric('orbit_exchange_rate_stale_total').get();
+      return metric.values.find((v) => v.labels.currency === 'USD')?.value ?? 0;
+    };
+    const before = await count();
+    await quoteUsdcAmount({ supabase: cachedAt(secondsAgo(3600)), plan, fetchImpl: okFeedFetch() });
+    expect(await count()).toBe(before + 1);
   });
 });

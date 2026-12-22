@@ -51,7 +51,9 @@ export interface OrbitCheckoutProps {
   /** #376: customizable recurring billing cadence options (weekly, monthly, annual) */
   cadences?: ('weekly' | 'monthly' | 'annual')[] | ('weekly' | 'monthly' | 'annual') | string[];
   onSuccess?: (event: OrbitSubscribedEvent & { email?: string; cadence?: string }) => void;
-  onError?: (error: { code: string; message: string }) => void;
+  /** `code` is `ALREADY_SUBSCRIBED` when the wallet already has an open subscription to the plan;
+   *  `portalUrl` then links to the customer portal (#499). */
+  onError?: (error: { code: string; message: string; portalUrl?: string }) => void;
   onClose?: () => void;
   /** #355: simulated wallet and settlement with a developer toolbar. Never touches the network. */
   sandbox?: boolean;

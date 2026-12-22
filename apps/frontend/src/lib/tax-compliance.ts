@@ -11,8 +11,14 @@ export interface MerchantTaxProfile {
   stateProvince?: string;
   postalCode?: string;
   country: string;
-  taxId: string; // EIN / TIN
+  taxId?: string;
+  hasTaxId?: boolean;
+  taxIdLast4?: string;
+  clearTaxId?: boolean;
   vatNumber?: string;
+  hasVatNumber?: boolean;
+  vatNumberLast4?: string;
+  clearVatNumber?: boolean;
   updatedAt?: string;
 }
 
@@ -21,6 +27,9 @@ export interface ContractorTaxRecord {
   legalName: string;
   country: string;
   taxId?: string;
+  hasTaxId?: boolean;
+  taxIdLast4?: string;
+  clearTaxId?: boolean;
   taxForm: "W-9" | "W-8BEN" | "pending";
   withholdingExempt: boolean;
   submittedAt: string | null;
@@ -78,7 +87,7 @@ export function saveTaxProfile(merchantId: string, profile: MerchantTaxProfile):
     businessLegalName: profile.businessLegalName.trim(),
     registeredEntityAddress: profile.registeredEntityAddress.trim(),
     country: profile.country.trim().toUpperCase(),
-    taxId: profile.taxId.trim(),
+    taxId: profile.taxId?.trim() || "",
     vatNumber: profile.vatNumber?.trim() || "",
     updatedAt: new Date().toISOString(),
   };

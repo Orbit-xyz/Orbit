@@ -1,13 +1,15 @@
 "use client";
 
 import { useState } from "react";
-import { Check, ShieldCheck, Trash2, UserPlus } from "lucide-react";
+import { AlertCircle, Check, Loader2, RefreshCw, ShieldCheck, Trash2, UserPlus } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import {
   Permission,
   ROLE_PERMISSIONS,
   TEAM_ROLES,
   TeamRole,
+  assignableRoles,
+  canManageRole,
   useTeam,
 } from "@/lib/team-context";
 import { InviteMemberModal } from "../modals/invite-member-modal";
@@ -40,15 +42,31 @@ function shortAddress(address: string) {
 export function TeamView() {
   const t = useTranslations("Team");
   const locale = useLocale();
-  const { members, currentMember, role, can, removeMember } = useTeam();
+  const { members, currentMember, role, can, isDemo, status, error, reload, removeMember, updateMemberRole } = useTeam();
   const [isInviteOpen, setIsInviteOpen] = useState(false);
-  const canManage = can("manageTeam");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const canManage = can("manageTeam") && status === "ready";
+  const roleOptions = assignableRoles(role);
 
   const formatDate = (iso: string) =>
     new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" }).format(new Date(iso));
 
-  const handleRemove = (id: string, name: string) => {
-    if (window.confirm(t("removeConfirm", { name }))) removeMember(id);
+  const handleRemove = async (id: string, name: string) => {
+    if (!window.confirm(t("removeConfirm", { name }))) return;
+    setBusyId(id);
+    setActionError(null);
+    const result = await removeMember(id);
+    setBusyId(null);
+    if (!result.ok) setActionError(t("removeFailed", { message: result.message }));
+  };
+
+  const handleRoleChange = async (id: string, nextRole: TeamRole) => {
+    setBusyId(id);
+    setActionError(null);
+    const result = await updateMemberRole(id, nextRole);
+    setBusyId(null);
+    if (!result.ok) setActionError(t("roleChangeFailed", { message: result.message }));
   };
 
   return (
@@ -81,6 +99,26 @@ export function TeamView() {
           </div>
         </div>
 
+        {status === "error" && (
+          <div role="alert" className="mt-5 flex items-start justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
+            <div className="flex items-start gap-2">
+              <AlertCircle size={14} className="mt-0.5 shrink-0" />
+              <span>{t("loadFailed", { message: error ?? "" })}</span>
+            </div>
+            <button onClick={reload} className="inline-flex items-center gap-1 font-semibold hover:underline shrink-0">
+              <RefreshCw size={12} />
+              {t("retry")}
+            </button>
+          </div>
+        )}
+        {actionError && (
+          <div role="alert" className="mt-5 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
+            <AlertCircle size={14} className="mt-0.5 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+        )}
+        {isDemo && <p className="mt-5 text-[11px] text-neutral-500">{t("demoNotice")}</p>}
+
         <div className="flex items-center justify-between pt-5 pb-3">
           <h3 className="text-sm font-semibold text-black">{t("members")}</h3>
           <span className="text-xs font-mono text-neutral-500">{t("memberCount", { count: members.length })}</span>
@@ -101,6 +139,8 @@ export function TeamView() {
               {members.map((member) => {
                 const isOwner = member.role === "owner";
                 const isSelf = currentMember?.id === member.id;
+                const canEdit = canManage && canManageRole(role, member.role);
+                const isBusy = busyId === member.id;
                 return (
                   <tr key={member.id} className="hover:bg-neutral-50/50 transition-colors">
                     <td className="py-3.5 px-5 font-semibold text-black">
@@ -113,24 +153,48 @@ export function TeamView() {
                       {member.walletAddress ? shortAddress(member.walletAddress) : "—"}
                     </td>
                     <td className="py-3.5 px-4">
-                      <RoleBadge role={member.role} />
+                      {canEdit && roleOptions.length > 1 ? (
+                        <select
+                          value={member.role}
+                          disabled={isBusy}
+                          onChange={(e) => handleRoleChange(member.id, e.target.value as TeamRole)}
+                          aria-label={`${t("changeRole")}: ${member.name}`}
+                          className="rounded-md border border-black/10 bg-white px-2 py-1 text-[11px] text-black focus:outline-hidden focus:ring-1 focus:ring-black disabled:opacity-50"
+                        >
+                          {roleOptions.map((r) => (
+                            <option key={r} value={r}>
+                              {t(`roles.${r}`)}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <RoleBadge role={member.role} />
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-neutral-500">{formatDate(member.joinedAt)}</td>
                     <td className="py-3.5 px-5 text-right">
                       <button
                         onClick={() => handleRemove(member.id, member.name)}
-                        disabled={isOwner || !canManage}
-                        title={isOwner ? t("cannotRemoveOwner") : canManage ? t("remove") : t("noPermission")}
+                        disabled={!canEdit || isBusy}
+                        title={isOwner ? t("cannotRemoveOwner") : canEdit ? t("remove") : t("noPermission")}
                         aria-label={`${t("remove")}: ${member.name}`}
                         className="p-1 text-neutral-400 hover:text-red-600 transition-colors disabled:opacity-30 disabled:hover:text-neutral-400 disabled:cursor-not-allowed"
                       >
-                        <Trash2 size={13} />
+                        {isBusy ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
                       </button>
                     </td>
                   </tr>
                 );
               })}
-              {members.length === 0 && (
+              {status === "loading" && (
+                <tr>
+                  <td colSpan={5} className="py-8 text-center text-neutral-500">
+                    <Loader2 size={14} className="inline animate-spin mr-2" />
+                    {t("loading")}
+                  </td>
+                </tr>
+              )}
+              {status === "ready" && members.length === 0 && (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-neutral-500">
                     {t("empty")}

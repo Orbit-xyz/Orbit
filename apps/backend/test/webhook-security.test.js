@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { promises as dns } from 'dns';
 import {
+  setHostResolver,
   validateWebhookURL,
   dispatchSecureWebhook,
   isPrivateOrReservedIP,
@@ -15,8 +16,10 @@ describe("Webhook Security Scanner (#177)", () => {
     // Spy on the shared dns.promises object so both this test and the code
     // under test observe the same mocked resolver functions.
     vi.restoreAllMocks();
+    // This file exercises the real resolver path with mocked dns calls.
+    setHostResolver(null);
     vi.spyOn(dns, "resolve4");
-    vi.spyOn(dns, "resolve6");
+    vi.spyOn(dns, "resolve6").mockRejectedValue(new Error("ENODATA"));
   });
 
   describe("isPrivateIPv4", () => {

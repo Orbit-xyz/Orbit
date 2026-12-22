@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
-import { Keypair, StrKey, Account } from '@stellar/stellar-sdk';
+import { Keypair, StrKey, Account, xdr, nativeToScVal } from '@stellar/stellar-sdk';
 import app from '../index.js';
 import portal from '../customer-portal.js';
 
@@ -111,7 +111,7 @@ describe('Customer portal challenge and session (#74)', () => {
         const token = portal.signSession(ALICE, sid, 1000, SESSION_SECRET);
         expect(portal.verifySession(token, 1200, SESSION_SECRET)?.sub).toBe(ALICE);
         expect(portal.verifySession(token, 1901, SESSION_SECRET)).toBeNull();
-        expect(portal.verifySession(token.slice(0, -1) + 'Z', 1001, SESSION_SECRET)).toBeNull();
+        expect(portal.verifySession(token.slice(0, -43) + 'A'.repeat(43), 1001, SESSION_SECRET)).toBeNull();
         delete process.env.CUSTOMER_PORTAL_JWT_SECRET;
         expect(() => portal.signSession(ALICE, sid)).toThrow('CUSTOMER_PORTAL_JWT_SECRET');
     });
@@ -186,6 +186,68 @@ describe('Customer portal challenge and session (#74)', () => {
         expect(result.body.message).toContain('not changed');
         expect(app.locals.supabase.rows.subscriptions[0].status).toBe('active');
     });
+    describe('open vaults of cancelled subscriptions (#501)', () => {
+        const CANCELLED_ID = '00000000-0000-4000-8000-000000000003';
+        const vault = () => xdr.ScVal.scvMap([
+            new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('interval_seconds'), val: nativeToScVal(2592000n, { type: 'u64' }) }),
+            new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('last_pull_timestamp'), val: nativeToScVal(0n, { type: 'u64' }) }),
+        ]);
+        const useChain = (vaultOpen) => {
+            process.env.ORBIT_CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32, 7));
+            app.locals.sorobanServer = {
+                getAccount: async wallet => new Account(wallet, '100'),
+                prepareTransaction: async tx => tx,
+                simulateTransaction: async () => ({ result: { retval: vaultOpen ? vault() : xdr.ScVal.scvVoid() } }),
+            };
+        };
+        const leaveCancelled = () => {
+            const rows = app.locals.supabase.rows.subscriptions;
+            rows.splice(0, 1, { ...rows[0], id: CANCELLED_ID, status: 'cancelled',
+                plans: { name: 'Pro', merchants: { name: 'Acme', wallet_address: M } } });
+        };
+
+        it('lists a cancelled subscription whose vault is still open', async () => {
+            leaveCancelled();
+            useChain(true);
+            const { token } = await logIn(alice);
+            const result = await request(app).get('/customer-portal/open-vaults').set(auth(token));
+            expect(result.status).toBe(200);
+            expect(result.body.open_vaults).toEqual([expect.objectContaining({
+                subscription_id: CANCELLED_ID, merchant_wallet_address: M, plan_name: 'Pro', merchant_name: 'Acme',
+            })]);
+        });
+
+        it('does not list a closed vault or one that another open subscription uses', async () => {
+            leaveCancelled();
+            useChain(false);
+            const { token } = await logIn(alice);
+            expect((await request(app).get('/customer-portal/open-vaults').set(auth(token))).body.open_vaults).toEqual([]);
+
+            useChain(true);
+            app.locals.supabase.rows.subscriptions.push({ id: '00000000-0000-4000-8000-000000000004', plan_id: 'plan-c',
+                status: 'active', customer_wallet_address: ALICE, created_at: '2026-11-01T00:00:00Z',
+                plans: { merchants: { wallet_address: M } } });
+            expect((await request(app).get('/customer-portal/open-vaults').set(auth(token))).body.open_vaults).toEqual([]);
+        });
+
+        it('prepares cancel_vault for the open vault of a cancelled subscription', async () => {
+            leaveCancelled();
+            useChain(true);
+            const { token } = await logIn(alice);
+            const result = await request(app).post('/customer-portal/cancel').set(auth(token)).send({ subscription_id: CANCELLED_ID });
+            expect(result.status).toBe(200);
+            expect(typeof result.body.transaction_xdr).toBe('string');
+        });
+
+        it('refuses when the vault of the cancelled subscription is already closed', async () => {
+            leaveCancelled();
+            useChain(false);
+            const { token } = await logIn(alice);
+            const result = await request(app).post('/customer-portal/cancel').set(auth(token)).send({ subscription_id: CANCELLED_ID });
+            expect(result.status).toBe(409);
+        });
+    });
+
     it('validates pagination before querying customer records', async () => {
         const { token } = await logIn(alice);
         const result = await request(app).get('/customer-portal/subscriptions?limit=100000').set(auth(token));

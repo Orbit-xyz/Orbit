@@ -269,9 +269,18 @@
       "errors": {
         "nameRequired": "Veuillez saisir un nom.",
         "walletInvalid": "Saisissez une clé publique Stellar valide (commence par G, 56 caractères).",
-        "walletDuplicate": "Ce portefeuille fait déjà partie de l'équipe."
-      }
-    }
+        "walletDuplicate": "Ce portefeuille fait déjà partie de l'équipe.",
+        "server": "Impossible d'envoyer l'invitation : {message}"
+      },
+      "submitting": "Envoi…"
+    },
+    "loading": "Chargement des membres de l'équipe…",
+    "loadFailed": "Impossible de charger l'équipe : {message}",
+    "retry": "Réessayer",
+    "changeRole": "Changer le rôle",
+    "roleChangeFailed": "Impossible de changer le rôle : {message}",
+    "removeFailed": "Impossible de retirer le membre : {message}",
+    "demoNotice": "Mode démo : cette équipe est enregistrée uniquement dans ce navigateur."
   },
   "Checkout": {
     "loading": "Chargement du paiement sécurisé…",
@@ -334,5 +343,19 @@
       "cooldown": "Un rappel a déjà été envoyé au cours des dernières 24 heures.",
       "dismiss": "Fermer"
     }
+  },
+  "RetentionView": {
+    "title": "Rétention des cohortes",
+    "subtitle": "Rétention en fin de mois issue de l’historique immuable du cycle de vie des abonnés. Le statut actuel n’est jamais projeté rétroactivement.",
+    "planIdLabel": "ID du forfait",
+    "allPlansPlaceholder": "Tous les forfaits",
+    "acquiredAfterLabel": "Acquis après le",
+    "acquiredBeforeLabel": "Acquis avant le",
+    "loadingHistory": "Chargement de l’historique…",
+    "cohortColumn": "Cohorte",
+    "acquiredColumn": "Acquis",
+    "noCohorts": "Aucune cohorte ne correspond à ces filtres.",
+    "drilldownTitle": "Détail du désabonnement",
+    "noChurnedWallets": "Aucun portefeuille désabonné dans cette cellule."
   }
 }

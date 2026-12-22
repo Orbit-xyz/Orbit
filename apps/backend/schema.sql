@@ -112,6 +112,8 @@ CREATE TABLE organization_members (
 );
 CREATE INDEX organization_members_org_role_idx ON organization_members (organization_id, role);
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS organization_member_wallet VARCHAR(255);
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS api_keys_member_idx ON api_keys (merchant_id, organization_member_wallet) WHERE organization_member_wallet IS NOT NULL;
 ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE organization_members ENABLE ROW LEVEL SECURITY;
 
@@ -279,31 +281,6 @@ CREATE INDEX IF NOT EXISTS exchange_rates_pair_fetched_at_idx
     ON exchange_rates (base_currency, quote_currency, fetched_at DESC);
 -- Backend-only: service role bypasses RLS, no public policy is defined.
 ALTER TABLE exchange_rates ENABLE ROW LEVEL SECURITY;
-
--- 10. Invoices Table
--- Stores billing invoices for merchant subscriptions, with cryptographic
--- verification signatures and PDF watermark data for document integrity.
-CREATE TABLE invoices (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
-    invoice_id VARCHAR(255) NOT NULL UNIQUE,
-    amount NUMERIC NOT NULL,
-    currency VARCHAR(32) NOT NULL DEFAULT 'USDC',
-    status VARCHAR(50) NOT NULL DEFAULT 'pending', -- 'pending', 'paid', 'cancelled', 'expired'
-    merchant_address VARCHAR(255) NOT NULL,
-    timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
-    verification_hash VARCHAR(64) NOT NULL, -- SHA-256 hex digest of invoice params
-    verification_status VARCHAR(50) NOT NULL DEFAULT 'verified', -- 'verified', 'tampered', 'invalid_signature'
-    pdf_watermark TEXT, -- Embedded watermark data (QR code + merchant info)
-    signed_pdf_url TEXT, -- URL to the signed PDF document
-    settled_at TIMESTAMP WITH TIME ZONE,
-    settlement_transaction VARCHAR(255),
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
-
-CREATE INDEX idx_invoices_merchant_id ON invoices (merchant_id);
-CREATE INDEX idx_invoices_status ON invoices (status);
-CREATE INDEX idx_invoices_invoice_id ON invoices (invoice_id);
 
 -- 11. Tax Transactions Table
 -- {"claimed": false, "record": ...} with the existing record otherwise.
@@ -613,6 +590,16 @@ ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS promotion_onchain_verified BO
 -- Atomic redemption: coupon is locked for the full transaction, and insertion
 -- and redemption-count increment roll back together on duplicate subscription.
 -- Call through the backend using the Supabase service role only.
+-- #498: on-chain vault behind each subscription
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS vault_tx_hash VARCHAR(64);
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS vault_verified_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS vault_verification_error TEXT;
+-- One vault transaction backs at most one subscription
+CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_vault_tx_hash_idx
+    ON subscriptions (LOWER(vault_tx_hash)) WHERE vault_tx_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS subscriptions_pending_vault_idx
+    ON subscriptions (created_at) WHERE status = 'pending_vault';
+
 CREATE OR REPLACE FUNCTION redeem_coupon_subscription(
     p_plan_id UUID,
     p_customer_wallet_address VARCHAR,
@@ -664,21 +651,20 @@ BEGIN
     IF v_discounted <= 0 OR v_discounted >= v_original THEN
         RAISE EXCEPTION 'Discount is not valid for this plan price' USING ERRCODE = 'P7501';
     END IF;
-    -- No on-chain authorization has been verified at checkout yet. The legacy
-    -- contract uses a fixed vault amount, so never label a coupon checkout as
-    -- an activated discounted subscription without confirming compatible terms.
+    -- #498: the subscription waits in pending_vault until its vault is verified
+    -- on-chain. The redemption is counted by activate_coupon_subscription, so a
+    -- checkout without a vault never uses up a limited coupon.
     INSERT INTO subscriptions (
         plan_id, customer_wallet_address, metadata, next_billing_date, status,
         quoted_rate, coupon_id, promotion_original_amount, promotion_discounted_amount,
         promotion_currency, promotion_duration_months, promotion_expires_at,
         promotion_onchain_verified
     ) VALUES (
-        p_plan_id, p_customer_wallet_address, COALESCE(p_metadata, '{}'::jsonb), NOW(), 'pending_promo',
+        p_plan_id, p_customer_wallet_address, COALESCE(p_metadata, '{}'::jsonb), NOW(), 'pending_vault',
         p_quoted_rate, v_coupon.id, v_original, v_discounted,
         v_currency, v_coupon.duration_months, NOW() + make_interval(months => v_coupon.duration_months),
         FALSE
     ) RETURNING * INTO v_sub;
-    UPDATE coupons SET redemptions_count = redemptions_count + 1 WHERE id = v_coupon.id;
     RETURN v_sub;
 END;
 $$;
@@ -686,6 +672,45 @@ REVOKE ALL ON FUNCTION redeem_coupon_subscription(UUID, VARCHAR, JSONB, VARCHAR,
     FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION redeem_coupon_subscription(UUID, VARCHAR, JSONB, VARCHAR, NUMERIC)
     TO service_role;
+
+-- #498: activates a coupon subscription once its vault is verified on-chain,
+-- counting the coupon redemption in the same transaction. Activating twice is a
+-- no-op that returns activated = false. The redemption limit is enforced here.
+CREATE OR REPLACE FUNCTION activate_coupon_subscription(p_subscription_id UUID)
+RETURNS JSONB
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    v_sub subscriptions%ROWTYPE;
+    v_coupon coupons%ROWTYPE;
+BEGIN
+    SELECT * INTO v_sub FROM subscriptions WHERE id = p_subscription_id FOR UPDATE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF v_sub.status <> 'pending_vault' THEN
+        RETURN jsonb_build_object('activated', FALSE, 'subscription', to_jsonb(v_sub));
+    END IF;
+    IF v_sub.coupon_id IS NOT NULL THEN
+        SELECT * INTO v_coupon FROM coupons WHERE id = v_sub.coupon_id FOR UPDATE;
+        IF FOUND THEN
+            IF v_coupon.max_redemptions IS NOT NULL AND
+               v_coupon.redemptions_count >= v_coupon.max_redemptions THEN
+                RAISE EXCEPTION 'Coupon redemption limit reached' USING ERRCODE = 'P7502';
+            END IF;
+            UPDATE coupons SET redemptions_count = redemptions_count + 1 WHERE id = v_coupon.id;
+        END IF;
+    END IF;
+    -- Coupon terms still need promotion_onchain_verified before discounted billing
+    UPDATE subscriptions
+       SET status = CASE WHEN coupon_id IS NOT NULL THEN 'pending_promo' ELSE 'active' END,
+           vault_verified_at = NOW(),
+           vault_verification_error = NULL
+     WHERE id = p_subscription_id
+     RETURNING * INTO v_sub;
+    RETURN jsonb_build_object('activated', TRUE, 'subscription', to_jsonb(v_sub));
+END;
+$$;
+REVOKE ALL ON FUNCTION activate_coupon_subscription(UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION activate_coupon_subscription(UUID) TO service_role;
 
 -- 101-ledger-checkpoints.sql
 -- Apply once to existing Supabase projects before enabling the indexer.
@@ -898,9 +923,17 @@ CREATE TABLE IF NOT EXISTS payout_distributions (
         CHECK (percentage_basis_points > 0 AND percentage_basis_points <= 10000),
     amount_usdc_units NUMERIC NOT NULL CHECK (amount_usdc_units >= 0),
     status VARCHAR(32) NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'submitted', 'settled', 'failed')),
+        CONSTRAINT payout_distributions_status_check
+        CHECK (status IN ('pending', 'submitted', 'settled', 'failed', 'skipped')),
     split_tx_hash VARCHAR(128),
     error TEXT,
+    -- #495: compare-and-swap retry counter and when the signed hash was stored
+    attempts INTEGER NOT NULL DEFAULT 0,
+    submitted_at TIMESTAMP WITH TIME ZONE,
+    -- #495: correction of amounts stored by the old remainder-to-partner bug
+    original_amount_usdc_units NUMERIC,
+    overpaid_usdc_units NUMERIC,
+    amount_corrected_at TIMESTAMP WITH TIME ZONE,
     settled_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
@@ -912,6 +945,15 @@ CREATE INDEX IF NOT EXISTS payout_distributions_status_idx
     ON payout_distributions (status);
 CREATE INDEX IF NOT EXISTS payout_distributions_primary_tx_idx
     ON payout_distributions (primary_tx_hash);
+CREATE INDEX IF NOT EXISTS payout_distributions_retry_idx
+    ON payout_distributions (status, created_at)
+    WHERE status IN ('pending', 'submitted', 'failed');
+CREATE OR REPLACE VIEW payout_distribution_overpayments AS
+    SELECT id, merchant_id, subscription_id, primary_tx_hash, recipient_wallet,
+           percentage_basis_points, amount_usdc_units, overpaid_usdc_units,
+           split_tx_hash, status, amount_corrected_at
+    FROM payout_distributions
+    WHERE overpaid_usdc_units > 0;
 
 ALTER TABLE merchant_payout_splits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payout_distributions ENABLE ROW LEVEL SECURITY;
@@ -919,6 +961,8 @@ REVOKE ALL ON TABLE merchant_payout_splits FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE payout_distributions FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON merchant_payout_splits TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON payout_distributions TO service_role;
+REVOKE ALL ON payout_distribution_overpayments FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON payout_distribution_overpayments TO service_role;
 
 -- 164-plan-price-indexation.sql
 -- Scheduled plan price indexation (#164): upcoming price changes, advance
@@ -1173,3 +1217,1400 @@ REVOKE ALL ON TABLE escrow_disputes FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON escrow_disputes TO service_role;
 
 
+
+-- 16. Merchant analytics challenges
+CREATE TABLE IF NOT EXISTS merchant_analytics_challenges (
+    id UUID PRIMARY KEY,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    wallet_address TEXT NOT NULL,
+    message TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS merchant_analytics_challenges_expiry_idx
+    ON merchant_analytics_challenges(expires_at);
+ALTER TABLE merchant_analytics_challenges ENABLE ROW LEVEL SECURITY;
+
+-- 17. External billing reconciliation (#506)
+-- Audit trail for Stripe and Shopify webhook events reconciled to Orbit
+-- subscriptions. merchant_id scopes every row to one merchant so cross-
+-- merchant queries are impossible at the database level.
+CREATE TABLE IF NOT EXISTS billing_reconciliations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    subscription_id UUID REFERENCES subscriptions(id) ON DELETE SET NULL,
+    merchant_id UUID REFERENCES merchants(id) ON DELETE CASCADE,
+    platform VARCHAR(32) NOT NULL CHECK (platform IN ('stripe', 'shopify')),
+    event_id VARCHAR(255) NOT NULL,
+    event_type VARCHAR(100) NOT NULL,
+    external_customer_id VARCHAR(255),
+    external_order_id VARCHAR(255),
+    status_before VARCHAR(50),
+    status_after VARCHAR(50),
+    reconciled_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    UNIQUE (platform, event_id)
+);
+CREATE INDEX IF NOT EXISTS billing_reconciliations_merchant_idx
+    ON billing_reconciliations (merchant_id, reconciled_at DESC);
+CREATE INDEX IF NOT EXISTS billing_reconciliations_subscription_idx
+    ON billing_reconciliations (subscription_id);
+
+ALTER TABLE billing_reconciliations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE billing_reconciliations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON billing_reconciliations TO service_role;
+
+-- Per-merchant platform integration config (Shopify shop domain, webhook
+-- secret, etc.). One row per (merchant, platform) pair.
+CREATE TABLE IF NOT EXISTS merchant_integrations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    platform VARCHAR(32) NOT NULL CHECK (platform IN ('shopify', 'stripe')),
+    shop_domain VARCHAR(255),                -- Shopify: <store>.myshopify.com
+    webhook_secret TEXT,                     -- per-merchant HMAC secret
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (merchant_id, platform)
+);
+CREATE INDEX IF NOT EXISTS merchant_integrations_platform_domain_idx
+    ON merchant_integrations (platform, shop_domain);
+
+ALTER TABLE merchant_integrations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE merchant_integrations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON merchant_integrations TO service_role;
+
+-- BEGIN VERSIONED MIGRATION SNAPSHOT
+-- Version-ordered UP sections. Catalog parity is checked in test/schema.test.js.
+
+-- snapshot: 20261018000000_stripe_fiat_billing.sql
+-- Stripe Connect account linked to a merchant, used to route Connect events
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS stripe_account_id VARCHAR(255) UNIQUE;
+
+-- Idempotency guard: one row per Stripe event id ever processed
+CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+    event_id VARCHAR(255) PRIMARY KEY,
+    event_type VARCHAR(100) NOT NULL,
+    merchant_id UUID REFERENCES merchants(id) ON DELETE SET NULL,
+    status VARCHAR(20) NOT NULL CHECK (status IN ('processing', 'processed', 'ignored')),
+    outcome VARCHAR(50),
+    received_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    processed_at TIMESTAMP WITH TIME ZONE
+);
+
+CREATE TABLE IF NOT EXISTS fiat_subscriptions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    stripe_subscription_id VARCHAR(255) NOT NULL UNIQUE,
+    stripe_customer_id VARCHAR(255),
+    status VARCHAR(50) NOT NULL,
+    currency VARCHAR(3) NOT NULL,
+    -- Monthly recurring revenue in the currency's minor units (e.g. cents)
+    mrr_minor BIGINT NOT NULL DEFAULT 0 CHECK (mrr_minor >= 0),
+    current_period_end TIMESTAMP WITH TIME ZONE,
+    canceled_at TIMESTAMP WITH TIME ZONE,
+    -- Stripe event.created of the newest applied event; older events are skipped
+    last_event_created BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS fiat_subscriptions_merchant_status_idx ON fiat_subscriptions (merchant_id, status);
+
+CREATE TABLE IF NOT EXISTS fiat_payments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    stripe_invoice_id VARCHAR(255) NOT NULL UNIQUE,
+    stripe_subscription_id VARCHAR(255),
+    stripe_customer_id VARCHAR(255),
+    amount_minor BIGINT NOT NULL CHECK (amount_minor >= 0),
+    currency VARCHAR(3) NOT NULL,
+    paid_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS fiat_payments_merchant_paid_at_idx ON fiat_payments (merchant_id, paid_at DESC);
+
+ALTER TABLE stripe_webhook_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fiat_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fiat_payments ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE stripe_webhook_events, fiat_subscriptions, fiat_payments FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON stripe_webhook_events, fiat_subscriptions, fiat_payments TO service_role;
+
+-- snapshot: 20261018000100_subscription_credentials.sql
+CREATE TABLE IF NOT EXISTS subscription_credentials (
+    jti UUID PRIMARY KEY,
+    subscription_id UUID NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    -- Pairwise pseudonym of the subscriber wallet; the raw address is never stored here
+    subject_hash VARCHAR(64) NOT NULL,
+    plan_tier VARCHAR(255) NOT NULL,
+    valid_until TIMESTAMP WITH TIME ZONE NOT NULL,
+    issued_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS subscription_credentials_subscription_idx ON subscription_credentials (subscription_id);
+
+CREATE TABLE IF NOT EXISTS credential_revocations (
+    jti UUID PRIMARY KEY,
+    subscription_id UUID,
+    reason VARCHAR(200) NOT NULL,
+    revoked_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE subscription_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE credential_revocations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE subscription_credentials, credential_revocations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON subscription_credentials, credential_revocations TO service_role;
+
+-- snapshot: 20261018000200_payment_links.sql
+CREATE TABLE IF NOT EXISTS payment_links (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  merchant_id uuid NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  plan_id uuid NOT NULL REFERENCES plans(id) ON DELETE RESTRICT,
+  title text NOT NULL CHECK (length(title) BETWEEN 1 AND 140),
+  cta_text text NOT NULL DEFAULT 'Pay with USDC',
+  accent_color text NOT NULL DEFAULT '#111827' CHECK (accent_color ~ '^#[0-9A-Fa-f]{6}$'),
+  redirect_url text,
+  collect_email boolean NOT NULL DEFAULT false,
+  collect_discord boolean NOT NULL DEFAULT false,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (id, plan_id)
+);
+CREATE INDEX IF NOT EXISTS payment_links_merchant_created_idx ON payment_links (merchant_id, created_at DESC);
+ALTER TABLE payment_links ENABLE ROW LEVEL SECURITY;
+-- Merchant access is enforced through authenticated API routes; no direct anonymous table writes.
+
+REVOKE ALL ON payment_links FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON payment_links TO service_role;
+
+-- snapshot: 20261119000000_webhook_dead_letters_and_api_key_tiers.sql
+-- Deliveries that still failed after every automatic retry. Kept for merchant
+-- inspection and manual replay (POST /webhooks/dead-letters/:id/replay).
+CREATE TABLE IF NOT EXISTS webhook_dead_letters (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    delivery_id UUID REFERENCES webhook_deliveries(id) ON DELETE SET NULL,
+    webhook_id UUID REFERENCES webhooks(id) ON DELETE CASCADE,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    event_type VARCHAR(100) NOT NULL,
+    payload JSONB NOT NULL,
+    destination_url TEXT,
+    attempt_count INTEGER NOT NULL,
+    last_response_status INTEGER,
+    last_response_body TEXT,
+    failed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    replayed_at TIMESTAMP WITH TIME ZONE,
+    replay_status VARCHAR(20) CHECK (replay_status IN ('success', 'failed')),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS webhook_dead_letters_merchant_failed_idx
+    ON webhook_dead_letters (merchant_id, failed_at DESC);
+-- Backend-only, like webhook_deliveries: RLS with no policies.
+ALTER TABLE webhook_dead_letters ENABLE ROW LEVEL SECURITY;
+
+-- Per-key request quota tier used by the API key rate limiter.
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS rate_limit_tier VARCHAR(16) NOT NULL DEFAULT 'free'
+    CHECK (rate_limit_tier IN ('free', 'pro'));
+
+-- snapshot: 20261119223000_recurring_pull_executions.sql
+CREATE TABLE IF NOT EXISTS recurring_pull_executions (
+    vault_id VARCHAR(64) NOT NULL,
+    billing_cycle TIMESTAMP WITH TIME ZONE NOT NULL,
+    subscription_id UUID NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    state VARCHAR(16) NOT NULL CHECK (state IN ('processing', 'retry', 'settled', 'failed')),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    next_retry_at TIMESTAMP WITH TIME ZONE,
+    lease_token UUID,
+    locked_until TIMESTAMP WITH TIME ZONE,
+    transaction_hash VARCHAR(64),
+    last_error TEXT,
+    settled_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (vault_id, billing_cycle)
+);
+
+CREATE INDEX IF NOT EXISTS recurring_pull_executions_due_idx
+    ON recurring_pull_executions (state, next_retry_at)
+    WHERE state = 'retry';
+CREATE INDEX IF NOT EXISTS recurring_pull_executions_subscription_idx
+    ON recurring_pull_executions (subscription_id, billing_cycle DESC);
+
+ALTER TABLE recurring_pull_executions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE recurring_pull_executions FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE recurring_pull_executions TO service_role;
+
+CREATE OR REPLACE FUNCTION claim_recurring_pull_cycle(
+    p_vault_id VARCHAR,
+    p_billing_cycle TIMESTAMP WITH TIME ZONE,
+    p_subscription_id UUID,
+    p_lease_token UUID,
+    p_lease_seconds INTEGER
+)
+RETURNS TABLE(claimed BOOLEAN, transaction_hash VARCHAR, attempt_count INTEGER)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_execution recurring_pull_executions%ROWTYPE;
+BEGIN
+    IF p_lease_seconds <= 0 THEN
+        RAISE EXCEPTION 'lease duration must be positive';
+    END IF;
+
+    INSERT INTO recurring_pull_executions (
+        vault_id, billing_cycle, subscription_id, state, attempt_count,
+        lease_token, locked_until
+    )
+    VALUES (
+        p_vault_id, p_billing_cycle, p_subscription_id, 'processing', 1,
+        p_lease_token, NOW() + make_interval(secs => p_lease_seconds)
+    )
+    ON CONFLICT (vault_id, billing_cycle) DO UPDATE
+    SET subscription_id = EXCLUDED.subscription_id,
+        state = 'processing',
+        attempt_count = CASE
+            WHEN recurring_pull_executions.transaction_hash IS NULL
+                THEN recurring_pull_executions.attempt_count + 1
+            ELSE recurring_pull_executions.attempt_count
+        END,
+        next_retry_at = NULL,
+        lease_token = EXCLUDED.lease_token,
+        locked_until = EXCLUDED.locked_until,
+        updated_at = NOW()
+    WHERE (
+        recurring_pull_executions.state = 'retry'
+        AND recurring_pull_executions.next_retry_at <= NOW()
+    ) OR (
+        recurring_pull_executions.state = 'processing'
+        AND recurring_pull_executions.locked_until <= NOW()
+    )
+    RETURNING * INTO v_execution;
+
+    IF FOUND THEN
+        RETURN QUERY SELECT TRUE, v_execution.transaction_hash, v_execution.attempt_count;
+    ELSE
+        RETURN QUERY SELECT FALSE, NULL::VARCHAR, 0;
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION claim_recurring_pull_cycle(VARCHAR, TIMESTAMP WITH TIME ZONE, UUID, UUID, INTEGER)
+    FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION claim_recurring_pull_cycle(VARCHAR, TIMESTAMP WITH TIME ZONE, UUID, UUID, INTEGER)
+    TO service_role;
+
+CREATE OR REPLACE FUNCTION settle_recurring_pull_cycle(
+    p_vault_id VARCHAR,
+    p_billing_cycle TIMESTAMP WITH TIME ZONE,
+    p_lease_token UUID,
+    p_transaction_hash VARCHAR,
+    p_settled_at TIMESTAMP WITH TIME ZONE,
+    p_next_billing_date TIMESTAMP WITH TIME ZONE
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_subscription_id UUID;
+BEGIN
+    SELECT subscription_id INTO v_subscription_id
+    FROM recurring_pull_executions
+    WHERE vault_id = p_vault_id
+      AND billing_cycle = p_billing_cycle
+      AND lease_token = p_lease_token
+      AND state = 'processing'
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN FALSE;
+    END IF;
+
+    UPDATE subscriptions
+    SET next_billing_date = p_next_billing_date,
+        status = 'active',
+        retry_count = 0,
+        dunning_status = NULL,
+        next_dunning_retry_at = NULL,
+        last_failure = NULL
+    WHERE id = v_subscription_id;
+
+    UPDATE recurring_pull_executions
+    SET state = 'settled',
+        transaction_hash = p_transaction_hash,
+        settled_at = p_settled_at,
+        next_retry_at = NULL,
+        last_error = NULL,
+        lease_token = NULL,
+        locked_until = NULL,
+        updated_at = p_settled_at
+    WHERE vault_id = p_vault_id
+      AND billing_cycle = p_billing_cycle
+      AND lease_token = p_lease_token
+      AND state = 'processing';
+
+    RETURN FOUND;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION settle_recurring_pull_cycle(VARCHAR, TIMESTAMP WITH TIME ZONE, UUID, VARCHAR, TIMESTAMP WITH TIME ZONE, TIMESTAMP WITH TIME ZONE)
+    FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION settle_recurring_pull_cycle(VARCHAR, TIMESTAMP WITH TIME ZONE, UUID, VARCHAR, TIMESTAMP WITH TIME ZONE, TIMESTAMP WITH TIME ZONE)
+    TO service_role;
+
+-- snapshot: 20261121000000_escrow_disputes.sql
+CREATE TABLE IF NOT EXISTS escrow_disputes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    contract_id VARCHAR(255) NOT NULL,
+    escrow_id VARCHAR(255) NOT NULL,
+    merchant_id UUID REFERENCES merchants(id) ON DELETE CASCADE,
+    employer_address VARCHAR(255),
+    contractor_address VARCHAR(255),
+    arbiter_address VARCHAR(255),
+    actor_address VARCHAR(255) NOT NULL,
+    event_type VARCHAR(50) NOT NULL,
+    status VARCHAR(50) NOT NULL,
+    disputed_balance NUMERIC NOT NULL DEFAULT 0,
+    disputed_balance_units NUMERIC NOT NULL DEFAULT 0,
+    ledger_sequence BIGINT NOT NULL,
+    transaction_hash VARCHAR(255),
+    resolution_url TEXT,
+    timeline JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS escrow_disputes_contract_escrow_idx ON escrow_disputes (contract_id, escrow_id);
+CREATE INDEX IF NOT EXISTS escrow_disputes_merchant_id_idx ON escrow_disputes (merchant_id);
+
+ALTER TABLE escrow_disputes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE escrow_disputes FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON escrow_disputes TO service_role;
+
+-- snapshot: 20261121000100_billing_reconciliations.sql
+CREATE TABLE IF NOT EXISTS billing_reconciliations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    subscription_id UUID REFERENCES subscriptions(id) ON DELETE SET NULL,
+    merchant_id UUID REFERENCES merchants(id) ON DELETE CASCADE,
+    platform VARCHAR(32) NOT NULL CHECK (platform IN ('stripe', 'shopify')),
+    event_id VARCHAR(255) NOT NULL,
+    event_type VARCHAR(100) NOT NULL,
+    external_customer_id VARCHAR(255),
+    external_order_id VARCHAR(255),
+    status_before VARCHAR(50),
+    status_after VARCHAR(50),
+    reconciled_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    UNIQUE (platform, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS billing_reconciliations_subscription_idx ON billing_reconciliations(subscription_id);
+CREATE INDEX IF NOT EXISTS billing_reconciliations_platform_idx ON billing_reconciliations(platform, event_id);
+
+ALTER TABLE billing_reconciliations ADD COLUMN IF NOT EXISTS customer_email VARCHAR(255);
+CREATE INDEX IF NOT EXISTS billing_reconciliations_merchant_idx
+    ON billing_reconciliations (merchant_id, reconciled_at DESC);
+ALTER TABLE billing_reconciliations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE billing_reconciliations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON billing_reconciliations TO service_role;
+
+-- snapshot: 20261121000200_exchange_rate_history.sql
+CREATE TABLE IF NOT EXISTS exchange_rate_history (
+    id BIGSERIAL PRIMARY KEY,
+    asset VARCHAR(8) NOT NULL,
+    price_usd DOUBLE PRECISION NOT NULL CHECK (price_usd > 0),
+    source VARCHAR(64) NOT NULL,
+    captured_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    archive_hour TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (asset, archive_hour)
+);
+
+CREATE INDEX IF NOT EXISTS exchange_rate_history_asset_hour_idx
+    ON exchange_rate_history (asset, archive_hour DESC);
+
+ALTER TABLE exchange_rate_history ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE exchange_rate_history FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT ON TABLE exchange_rate_history TO service_role;
+
+-- snapshot: 20261122000000_telegram_discord_webhook_alerts.sql
+ALTER TABLE webhook_alert_channels
+    DROP CONSTRAINT IF EXISTS webhook_alert_channels_type_check;
+ALTER TABLE webhook_alert_channels
+    ADD CONSTRAINT webhook_alert_channels_type_check
+    CHECK (type IN ('slack', 'pagerduty', 'email', 'discord', 'telegram'));
+
+-- snapshot: 20261122120000_merchant_brand_profile.sql
+ALTER TABLE merchants
+    ADD COLUMN IF NOT EXISTS tagline VARCHAR(160),
+    ADD COLUMN IF NOT EXISTS support_email VARCHAR(254),
+    ADD COLUMN IF NOT EXISTS website_url TEXT,
+    ADD COLUMN IF NOT EXISTS logo_url TEXT,
+    ADD COLUMN IF NOT EXISTS banner_url TEXT,
+    ADD COLUMN IF NOT EXISTS accent_color VARCHAR(7)
+        CHECK (accent_color IS NULL OR accent_color ~ '^#[0-9a-fA-F]{6}$');
+
+-- snapshot: 20261213000000_payment_link_branding.sql
+ALTER TABLE payment_links
+    ADD COLUMN IF NOT EXISTS headline VARCHAR(160),
+    ADD COLUMN IF NOT EXISTS logo_url TEXT,
+    ADD COLUMN IF NOT EXISTS terms_url TEXT;
+
+-- snapshot: 20261217000000_churn_survey_responses.sql
+CREATE TABLE IF NOT EXISTS churn_survey_responses (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    subscriber_wallet VARCHAR(255) NOT NULL,
+    plan_id UUID REFERENCES plans(id) ON DELETE SET NULL,
+    reason VARCHAR(255) NOT NULL,
+    comment TEXT,
+    retention_accepted BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_churn_survey_responses_merchant_created
+    ON churn_survey_responses (merchant_id, created_at DESC);
+
+-- snapshot: 20261217000100_payroll_contacts.sql
+CREATE TABLE IF NOT EXISTS payroll_contacts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    role VARCHAR(255) NOT NULL DEFAULT '',
+    wallet_address VARCHAR(255) NOT NULL,
+    amount NUMERIC NOT NULL CHECK (amount > 0),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (merchant_id, wallet_address)
+);
+
+CREATE INDEX IF NOT EXISTS idx_payroll_contacts_merchant
+    ON payroll_contacts (merchant_id, created_at DESC);
+
+-- snapshot: 20261217000200_merchant_analytics_challenges.sql
+CREATE TABLE IF NOT EXISTS merchant_analytics_challenges (
+    id UUID PRIMARY KEY,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    wallet_address TEXT NOT NULL,
+    message TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS merchant_analytics_challenges_expiry_idx
+    ON merchant_analytics_challenges(expires_at);
+ALTER TABLE merchant_analytics_challenges ENABLE ROW LEVEL SECURITY;
+-- No anon/authenticated policies. Access only with backend service_role.
+
+CREATE OR REPLACE FUNCTION merchant_analytics_overview(
+    p_merchant_id UUID, p_start TIMESTAMPTZ, p_end TIMESTAMPTZ
+) RETURNS JSONB
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
+  WITH merchant_subs AS (
+    SELECT s.status, s.created_at, p.currency, p.usdc_amount, p.interval_seconds
+      FROM subscriptions s
+      JOIN plans p ON p.id = s.plan_id
+     WHERE p.merchant_id = p_merchant_id
+  ),
+  subscriber_totals AS (
+    SELECT
+      count(*) FILTER (WHERE status = 'active')::integer AS active_count,
+      count(*) FILTER (WHERE created_at >= p_start AND created_at < p_end)::integer AS new_count,
+      count(*) FILTER (WHERE created_at >= p_start - (p_end - p_start) AND created_at < p_start)::integer AS previous_count,
+      COALESCE(sum(CASE
+          WHEN status = 'active' AND (currency IS NULL OR currency = 'USDC')
+            AND interval_seconds > 0 AND usdc_amount >= 0
+          THEN usdc_amount::numeric * 2629800 / interval_seconds
+          ELSE 0::numeric END), 0::numeric) AS mrr_units,
+      count(*) FILTER (WHERE status = 'active' AND
+          (currency IS DISTINCT FROM 'USDC' AND currency IS NOT NULL
+           OR usdc_amount IS NULL OR interval_seconds IS NULL OR interval_seconds <= 0))::integer AS excluded_count
+    FROM merchant_subs
+  ),
+  settled AS (
+    SELECT settled_at, amount_usdc_units::numeric AS amount
+      FROM payment_transactions
+     WHERE merchant_id = p_merchant_id AND status = 'settled'
+  ),
+  revenue_totals AS (
+    SELECT COALESCE(sum(amount), 0::numeric) AS all_time,
+           COALESCE(sum(amount) FILTER (WHERE settled_at >= p_start AND settled_at < p_end), 0::numeric) AS in_range
+    FROM settled
+  ),
+  grouped AS (
+    SELECT (settled_at AT TIME ZONE 'UTC')::date AS day,
+           sum(amount) AS units
+      FROM settled
+     WHERE settled_at >= p_start AND settled_at < p_end
+     GROUP BY (settled_at AT TIME ZONE 'UTC')::date
+  )
+  SELECT jsonb_build_object(
+      'active_subscribers', st.active_count,
+      'new_subscribers', st.new_count,
+      'previous_new_subscribers', st.previous_count,
+      'mrr_usdc_units', round(st.mrr_units)::text,
+      'mrr_incomplete', (st.excluded_count > 0),
+      'settled_volume_usdc_units', rt.all_time::text,
+      'period_settled_usdc_units', rt.in_range::text,
+      'points', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+          'date', g.day::text, 'amount_usdc_units', g.units::text) ORDER BY g.day) FROM grouped g), '[]'::jsonb)
+  )
+  FROM subscriber_totals st CROSS JOIN revenue_totals rt;
+$$;
+REVOKE ALL ON FUNCTION merchant_analytics_overview(UUID, TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION merchant_analytics_overview(UUID, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
+
+-- snapshot: 20261217000201_merchant_domains.sql
+CREATE TABLE IF NOT EXISTS merchant_domains (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    domain VARCHAR(253) NOT NULL,
+    verification_status VARCHAR(32) NOT NULL DEFAULT 'pending_dns',
+    verification_token VARCHAR(64) NOT NULL,
+    cname_target VARCHAR(253) NOT NULL DEFAULT 'cname.orbit.app',
+    vanity_slugs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (merchant_id, domain)
+);
+
+CREATE INDEX IF NOT EXISTS idx_merchant_domains_merchant
+    ON merchant_domains (merchant_id, created_at DESC);
+
+-- snapshot: 20261217000300_gift_passes_and_tax_compliance.sql
+CREATE TABLE IF NOT EXISTS gift_passes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    code VARCHAR(64) NOT NULL,
+    plan_id VARCHAR(128) NOT NULL,
+    plan_name VARCHAR(255) NOT NULL,
+    months INTEGER NOT NULL CHECK (months > 0),
+    amount NUMERIC NOT NULL CHECK (amount >= 0),
+    claim_url TEXT NOT NULL,
+    state VARCHAR(32) NOT NULL DEFAULT 'unclaimed',
+    claimed_at TIMESTAMP WITH TIME ZONE,
+    claimed_by VARCHAR(255),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (merchant_id, code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gift_passes_merchant
+    ON gift_passes (merchant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS merchant_tax_profiles (
+    merchant_id UUID PRIMARY KEY REFERENCES merchants(id) ON DELETE CASCADE,
+    business_legal_name VARCHAR(255) NOT NULL,
+    registered_entity_address TEXT NOT NULL,
+    city VARCHAR(128),
+    state_province VARCHAR(128),
+    postal_code VARCHAR(32),
+    country VARCHAR(8) NOT NULL,
+    tax_id VARCHAR(128) NOT NULL,
+    vat_number VARCHAR(128),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS contractor_tax_records (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    wallet_address VARCHAR(128) NOT NULL,
+    legal_name VARCHAR(255) NOT NULL,
+    country VARCHAR(8) NOT NULL,
+    tax_id VARCHAR(128) NOT NULL DEFAULT '',
+    tax_form VARCHAR(16) NOT NULL DEFAULT 'pending',
+    withholding_exempt BOOLEAN NOT NULL DEFAULT FALSE,
+    submitted_at TIMESTAMP WITH TIME ZONE,
+    notes TEXT,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (merchant_id, wallet_address)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contractor_tax_records_merchant
+    ON contractor_tax_records (merchant_id, updated_at DESC);
+
+-- snapshot: 20261217000301_gift_passes_payment_and_claims.sql
+CREATE TABLE IF NOT EXISTS gift_pass_batches (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    plan_id UUID REFERENCES plans(id) ON DELETE SET NULL,
+    quantity INT NOT NULL,
+    months INT NOT NULL,
+    unit_price DECIMAL(18, 8) NOT NULL,
+    total_amount DECIMAL(18, 8) NOT NULL,
+    payment_tx_hash VARCHAR(255),
+    payment_status VARCHAR(50) NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    paid_at TIMESTAMP WITH TIME ZONE,
+    created_by_wallet VARCHAR(255) NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gift_pass_batches_merchant
+    ON gift_pass_batches (merchant_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_gift_pass_batches_payment_status
+    ON gift_pass_batches (payment_status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS gift_pass_codes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    batch_id UUID NOT NULL REFERENCES gift_pass_batches(id) ON DELETE CASCADE,
+    code_hash VARCHAR(255) NOT NULL UNIQUE,
+    claim_url VARCHAR(2048) NOT NULL,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    plan_id UUID REFERENCES plans(id) ON DELETE SET NULL,
+    months INT NOT NULL,
+    amount DECIMAL(18, 8) NOT NULL,
+    state VARCHAR(50) NOT NULL DEFAULT 'unclaimed',
+    claim_attempts INT NOT NULL DEFAULT 0,
+    last_attempt_at TIMESTAMP WITH TIME ZONE,
+    claimed_by_wallet VARCHAR(255),
+    claimed_at TIMESTAMP WITH TIME ZONE,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gift_pass_codes_merchant
+    ON gift_pass_codes (merchant_id, state, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_gift_pass_codes_batch
+    ON gift_pass_codes (batch_id, state);
+
+CREATE INDEX IF NOT EXISTS idx_gift_pass_codes_expires
+    ON gift_pass_codes (expires_at);
+
+CREATE TABLE IF NOT EXISTS gift_pass_claim_rate_limits (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code_prefix VARCHAR(10) NOT NULL,
+    ip_address VARCHAR(45) NOT NULL,
+    attempt_count INT NOT NULL DEFAULT 1,
+    first_attempt_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE(code_prefix, ip_address)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gift_pass_rate_limits_expiry
+    ON gift_pass_claim_rate_limits (first_attempt_at);
+
+-- snapshot: 20261217000302_wallet_auth_and_multisig.sql
+CREATE TABLE IF NOT EXISTS wallet_auth_challenges (
+    nonce TEXT PRIMARY KEY,
+    address VARCHAR(56) NOT NULL,
+    message TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS wallet_auth_challenges_expiry_idx ON wallet_auth_challenges (expires_at);
+ALTER TABLE wallet_auth_challenges ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS merchant_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS merchant_sessions_merchant_idx ON merchant_sessions (merchant_id, expires_at);
+ALTER TABLE merchant_sessions ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS multisig_proposals (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    title VARCHAR(255) NOT NULL,
+    unsigned_envelope_xdr TEXT NOT NULL,
+    signed_envelope_xdr TEXT,
+    signers JSONB NOT NULL,
+    threshold INTEGER NOT NULL CHECK (threshold > 0),
+    collected_weight INTEGER NOT NULL DEFAULT 0 CHECK (collected_weight >= 0),
+    status VARCHAR(32) NOT NULL DEFAULT 'collecting'
+        CHECK (status IN ('collecting', 'ready', 'pending', 'broadcast', 'failed')),
+    tx_hash VARCHAR(128),
+    result JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS multisig_proposals_merchant_idx ON multisig_proposals (merchant_id, created_at DESC);
+ALTER TABLE multisig_proposals ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS multisig_proposal_signatures (
+    proposal_id UUID NOT NULL REFERENCES multisig_proposals(id) ON DELETE CASCADE,
+    wallet_address VARCHAR(56) NOT NULL,
+    signature TEXT NOT NULL,
+    hint VARCHAR(8) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (proposal_id, wallet_address)
+);
+ALTER TABLE multisig_proposal_signatures ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS payroll_batches (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    contract_id VARCHAR(56) NOT NULL,
+    token_id VARCHAR(56) NOT NULL,
+    recipients JSONB NOT NULL,
+    total_amount NUMERIC NOT NULL CHECK (total_amount > 0),
+    status VARCHAR(32) NOT NULL CHECK (status IN ('pending', 'confirmed', 'failed')),
+    tx_hash VARCHAR(128),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    confirmed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS payroll_batches_merchant_idx ON payroll_batches (merchant_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS payroll_batches_merchant_tx_hash_idx ON payroll_batches (merchant_id, tx_hash) WHERE tx_hash IS NOT NULL;
+ALTER TABLE payroll_batches ENABLE ROW LEVEL SECURITY;
+
+-- snapshot: 20261217000400_merchant_notifications_inbox.sql
+CREATE TABLE IF NOT EXISTS merchant_notifications (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    org_member_id UUID REFERENCES organization_members(id) ON DELETE SET NULL,
+    event_type VARCHAR(100) NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    message TEXT NOT NULL,
+    metadata JSONB,
+    is_read BOOLEAN NOT NULL DEFAULT FALSE,
+    read_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_merchant_notifications_merchant_created
+    ON merchant_notifications (merchant_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_merchant_notifications_unread
+    ON merchant_notifications (merchant_id, is_read, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_merchant_notifications_type
+    ON merchant_notifications (merchant_id, event_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS merchant_notification_preferences (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL UNIQUE REFERENCES merchants(id) ON DELETE CASCADE,
+    event_types JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- snapshot: 20261220000000_customer_payment_retry.sql
+ALTER TABLE recurring_pull_executions
+    ADD COLUMN IF NOT EXISTS customer_retry_requested_at TIMESTAMP WITH TIME ZONE;
+
+CREATE OR REPLACE FUNCTION rearm_recurring_pull_cycle(
+    p_vault_id VARCHAR,
+    p_billing_cycle TIMESTAMP WITH TIME ZONE,
+    p_subscription_id UUID,
+    p_expected_transaction_hash VARCHAR,
+    p_clear_transaction_hash BOOLEAN,
+    p_min_interval_seconds INTEGER
+)
+RETURNS TABLE(outcome VARCHAR, retry_after_seconds INTEGER)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_execution recurring_pull_executions%ROWTYPE;
+BEGIN
+    IF p_min_interval_seconds < 0 THEN
+        RAISE EXCEPTION 'retry interval must not be negative';
+    END IF;
+
+    SELECT * INTO v_execution
+    FROM recurring_pull_executions
+    WHERE vault_id = p_vault_id AND billing_cycle = p_billing_cycle
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        -- The cycle was never attempted by the worker (for example a manual
+        -- pull failed): start it as a due retry and remember the request time.
+        INSERT INTO recurring_pull_executions (
+            vault_id, billing_cycle, subscription_id, state, attempt_count,
+            next_retry_at, customer_retry_requested_at
+        )
+        VALUES (p_vault_id, p_billing_cycle, p_subscription_id, 'retry', 0, NOW(), NOW())
+        ON CONFLICT (vault_id, billing_cycle) DO NOTHING;
+        IF FOUND THEN
+            RETURN QUERY SELECT 'rearmed'::VARCHAR, 0;
+        ELSE
+            RETURN QUERY SELECT 'conflict'::VARCHAR, 0;
+        END IF;
+        RETURN;
+    END IF;
+
+    IF v_execution.state <> 'failed'
+        OR v_execution.transaction_hash IS DISTINCT FROM p_expected_transaction_hash THEN
+        RETURN QUERY SELECT 'conflict'::VARCHAR, 0;
+        RETURN;
+    END IF;
+
+    IF v_execution.customer_retry_requested_at IS NOT NULL
+        AND v_execution.customer_retry_requested_at + make_interval(secs => p_min_interval_seconds) > NOW() THEN
+        RETURN QUERY SELECT 'rate_limited'::VARCHAR,
+            CEIL(EXTRACT(EPOCH FROM (v_execution.customer_retry_requested_at
+                + make_interval(secs => p_min_interval_seconds) - NOW())))::INTEGER;
+        RETURN;
+    END IF;
+
+    UPDATE recurring_pull_executions
+    SET state = 'retry',
+        attempt_count = 0,
+        next_retry_at = NOW(),
+        transaction_hash = CASE WHEN p_clear_transaction_hash THEN NULL ELSE transaction_hash END,
+        last_error = NULL,
+        lease_token = NULL,
+        locked_until = NULL,
+        customer_retry_requested_at = NOW(),
+        updated_at = NOW()
+    WHERE vault_id = p_vault_id AND billing_cycle = p_billing_cycle;
+
+    RETURN QUERY SELECT 'rearmed'::VARCHAR, 0;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION rearm_recurring_pull_cycle(VARCHAR, TIMESTAMP WITH TIME ZONE, UUID, VARCHAR, BOOLEAN, INTEGER)
+    FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION rearm_recurring_pull_cycle(VARCHAR, TIMESTAMP WITH TIME ZONE, UUID, VARCHAR, BOOLEAN, INTEGER)
+    TO service_role;
+
+-- snapshot: 20261220000001_subscription_resubscribe.sql
+ALTER TABLE subscriptions
+    DROP CONSTRAINT IF EXISTS subscriptions_plan_id_customer_wallet_address_key;
+CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_open_plan_wallet_idx
+    ON subscriptions (plan_id, customer_wallet_address)
+    WHERE status <> 'cancelled';
+-- History lookups for one wallet and plan, newest first.
+CREATE INDEX IF NOT EXISTS subscriptions_plan_wallet_created_idx
+    ON subscriptions (plan_id, customer_wallet_address, created_at DESC);
+
+-- snapshot: 20261220000100_merchant_cancellation_onchain.sql
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cancellation_requested_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cancellation_previous_status VARCHAR(50);
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cancellation_tx_hash VARCHAR(128);
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP WITH TIME ZONE;
+CREATE INDEX IF NOT EXISTS subscriptions_cancelling_idx
+    ON subscriptions (cancellation_requested_at)
+    WHERE status = 'cancelling';
+
+-- snapshot: 20261220000200_price_change_consent.sql
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS agreed_usdc_amount NUMERIC
+    CHECK (agreed_usdc_amount IS NULL OR agreed_usdc_amount > 0);
+-- Existing USDC subscriptions: the price they subscribed at. Where a plan price was
+-- already raised without consent, the vault still holds the old amount and the
+-- reconciler corrects agreed_usdc_amount from get_vault on its next run.
+UPDATE subscriptions s
+   SET agreed_usdc_amount = CASE
+           WHEN s.coupon_id IS NOT NULL AND s.promotion_currency = 'USDC' AND s.promotion_discounted_amount > 0
+           THEN s.promotion_discounted_amount
+           ELSE p.usdc_amount END
+  FROM plans p
+ WHERE p.id = s.plan_id
+   AND s.agreed_usdc_amount IS NULL
+   AND (p.currency IS NULL OR p.currency = 'USDC')
+   AND p.usdc_amount > 0;
+
+-- What happens to a customer who does not answer: keep paying the old price, or end the subscription
+ALTER TABLE plan_price_schedules ADD COLUMN IF NOT EXISTS non_response_action VARCHAR(16) NOT NULL DEFAULT 'keep_old_price'
+    CHECK (non_response_action IN ('keep_old_price', 'cancel'));
+
+ALTER TABLE plan_price_reauthorizations ADD COLUMN IF NOT EXISTS transaction_hash VARCHAR(128);
+ALTER TABLE plan_price_reauthorizations ADD COLUMN IF NOT EXISTS customer_notified_at TIMESTAMP WITH TIME ZONE;
+-- Set when a pending request expires: 'kept_old_price' or 'cancelled'
+ALTER TABLE plan_price_reauthorizations ADD COLUMN IF NOT EXISTS resolution VARCHAR(32)
+    CHECK (resolution IS NULL OR resolution IN ('kept_old_price', 'cancelled'));
+
+-- MRR from the amounts customers actually pay, not the plan's current price
+CREATE OR REPLACE FUNCTION merchant_analytics_overview(
+    p_merchant_id UUID, p_start TIMESTAMPTZ, p_end TIMESTAMPTZ
+) RETURNS JSONB
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
+  WITH merchant_subs AS (
+    SELECT s.status, s.created_at, p.currency,
+           COALESCE(s.agreed_usdc_amount, p.usdc_amount) AS usdc_amount, p.interval_seconds
+      FROM subscriptions s
+      JOIN plans p ON p.id = s.plan_id
+     WHERE p.merchant_id = p_merchant_id
+  ),
+  subscriber_totals AS (
+    SELECT
+      count(*) FILTER (WHERE status = 'active')::integer AS active_count,
+      count(*) FILTER (WHERE created_at >= p_start AND created_at < p_end)::integer AS new_count,
+      count(*) FILTER (WHERE created_at >= p_start - (p_end - p_start) AND created_at < p_start)::integer AS previous_count,
+      COALESCE(sum(CASE
+          WHEN status = 'active' AND (currency IS NULL OR currency = 'USDC')
+            AND interval_seconds > 0 AND usdc_amount >= 0
+          THEN usdc_amount::numeric * 2629800 / interval_seconds
+          ELSE 0::numeric END), 0::numeric) AS mrr_units,
+      count(*) FILTER (WHERE status = 'active' AND
+          (currency IS DISTINCT FROM 'USDC' AND currency IS NOT NULL
+           OR usdc_amount IS NULL OR interval_seconds IS NULL OR interval_seconds <= 0))::integer AS excluded_count
+    FROM merchant_subs
+  ),
+  settled AS (
+    SELECT settled_at, amount_usdc_units::numeric AS amount
+      FROM payment_transactions
+     WHERE merchant_id = p_merchant_id AND status = 'settled'
+  ),
+  revenue_totals AS (
+    SELECT COALESCE(sum(amount), 0::numeric) AS all_time,
+           COALESCE(sum(amount) FILTER (WHERE settled_at >= p_start AND settled_at < p_end), 0::numeric) AS in_range
+    FROM settled
+  ),
+  grouped AS (
+    SELECT (settled_at AT TIME ZONE 'UTC')::date AS day,
+           sum(amount) AS units
+      FROM settled
+     WHERE settled_at >= p_start AND settled_at < p_end
+     GROUP BY (settled_at AT TIME ZONE 'UTC')::date
+  )
+  SELECT jsonb_build_object(
+      'active_subscribers', st.active_count,
+      'new_subscribers', st.new_count,
+      'previous_new_subscribers', st.previous_count,
+      'mrr_usdc_units', round(st.mrr_units)::text,
+      'mrr_incomplete', (st.excluded_count > 0),
+      'settled_volume_usdc_units', rt.all_time::text,
+      'period_settled_usdc_units', rt.in_range::text,
+      'points', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+          'date', g.day::text, 'amount_usdc_units', g.units::text) ORDER BY g.day) FROM grouped g), '[]'::jsonb)
+  )
+  FROM subscriber_totals st CROSS JOIN revenue_totals rt;
+$$;
+REVOKE ALL ON FUNCTION merchant_analytics_overview(UUID, TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION merchant_analytics_overview(UUID, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
+
+-- snapshot: 20261220000300_api_key_organization_scope.sql
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS api_keys_member_idx
+    ON api_keys (merchant_id, organization_member_wallet)
+    WHERE organization_member_wallet IS NOT NULL;
+
+-- snapshot: 20261220000400_payment_refunds.sql
+CREATE TABLE IF NOT EXISTS payment_refunds (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    payment_transaction_id UUID NOT NULL REFERENCES payment_transactions(id) ON DELETE RESTRICT,
+    subscription_id UUID NOT NULL REFERENCES subscriptions(id) ON DELETE RESTRICT,
+    customer_wallet_address VARCHAR(255) NOT NULL,
+    token_contract_id VARCHAR(64) NOT NULL,
+    amount_usdc_units NUMERIC NOT NULL CHECK (amount_usdc_units > 0),
+    reason TEXT,
+    status VARCHAR(16) NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'submitted', 'confirmed', 'failed', 'cancelled')),
+    tx_hash VARCHAR(128) UNIQUE,
+    failure_reason TEXT,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    confirmed_at TIMESTAMP WITH TIME ZONE,
+    CHECK (status <> 'confirmed' OR (tx_hash IS NOT NULL AND confirmed_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS payment_refunds_payment_idx ON payment_refunds (payment_transaction_id, status);
+CREATE INDEX IF NOT EXISTS payment_refunds_subscription_idx ON payment_refunds (subscription_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS payment_refunds_merchant_confirmed_idx
+    ON payment_refunds (merchant_id, confirmed_at DESC) WHERE status = 'confirmed';
+
+-- Refunds never exceed the payment. Locking the payment row serializes
+-- parallel reservations, so the second one sees the first.
+CREATE OR REPLACE FUNCTION payment_refunds_within_payment() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE v_paid NUMERIC; v_reserved NUMERIC;
+BEGIN
+    IF NEW.status IN ('failed', 'cancelled') THEN RETURN NEW; END IF;
+    SELECT amount_usdc_units INTO v_paid FROM payment_transactions
+        WHERE id = NEW.payment_transaction_id AND merchant_id = NEW.merchant_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'refund_payment_not_found' USING ERRCODE = '23503';
+    END IF;
+    SELECT COALESCE(SUM(amount_usdc_units), 0) INTO v_reserved FROM payment_refunds
+        WHERE payment_transaction_id = NEW.payment_transaction_id
+          AND id <> NEW.id
+          AND (status IN ('submitted', 'confirmed') OR (status = 'pending' AND expires_at > NOW()));
+    IF v_reserved + NEW.amount_usdc_units > v_paid THEN
+        RAISE EXCEPTION 'refund_exceeds_payment' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS payment_refunds_within_payment ON payment_refunds;
+CREATE TRIGGER payment_refunds_within_payment
+    BEFORE INSERT OR UPDATE OF amount_usdc_units, status, expires_at ON payment_refunds
+    FOR EACH ROW EXECUTE FUNCTION payment_refunds_within_payment();
+
+ALTER TABLE payment_refunds ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE payment_refunds FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON payment_refunds TO service_role;
+
+-- Revenue analytics report confirmed refunds and the net amount.
+CREATE OR REPLACE FUNCTION merchant_analytics(p_merchant_id UUID, p_from TIMESTAMPTZ, p_to TIMESTAMPTZ)
+RETURNS JSONB LANGUAGE sql STABLE AS $$
+    WITH settled AS (
+        SELECT COUNT(*) AS payments, COALESCE(SUM((changes_after->>'amount')::NUMERIC), 0) AS amount
+        FROM audit_logs WHERE merchant_id = p_merchant_id AND action = 'pull.execute'
+            AND created_at >= p_from AND created_at < p_to
+    ), refunded AS (
+        SELECT COUNT(*) AS refunds, COALESCE(SUM(amount_usdc_units), 0) AS amount
+        FROM payment_refunds WHERE merchant_id = p_merchant_id AND status = 'confirmed'
+            AND confirmed_at >= p_from AND confirmed_at < p_to
+    )
+    SELECT jsonb_build_object(
+        'activeSubscribers', (SELECT COUNT(*) FROM subscriptions s JOIN plans p ON p.id = s.plan_id
+            WHERE p.merchant_id = p_merchant_id AND s.status = 'active'),
+        'settledPayments', settled.payments,
+        'settledAmount', settled.amount::TEXT,
+        'refunds', refunded.refunds,
+        'refundedAmount', refunded.amount::TEXT,
+        'netAmount', (settled.amount - refunded.amount)::TEXT
+    ) FROM settled, refunded;
+$$;
+REVOKE EXECUTE ON FUNCTION merchant_analytics(UUID, TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION merchant_analytics(UUID, TIMESTAMPTZ, TIMESTAMPTZ) TO service_role;
+
+-- snapshot: 20261221000000_api_key_scopes.sql
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scopes JSONB;
+
+-- snapshot: 20261221000100_domain_verification.sql
+ALTER TABLE merchant_domains ADD COLUMN IF NOT EXISTS certificate_status VARCHAR(16) NOT NULL DEFAULT 'pending';
+ALTER TABLE merchant_domains ADD COLUMN IF NOT EXISTS dns_verified_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE merchant_domains ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE merchant_domains ADD COLUMN IF NOT EXISTS last_error TEXT;
+
+-- Pending claims do not block another merchant. Only a verified/active claim is unique.
+CREATE UNIQUE INDEX IF NOT EXISTS merchant_domains_verified_hostname_idx
+    ON merchant_domains (domain)
+    WHERE verification_status IN ('verified', 'active');
+
+-- snapshot: 20261221001000_secure_gift_passes.sql
+ALTER TABLE gift_pass_batches ADD COLUMN IF NOT EXISTS amount_units NUMERIC;
+ALTER TABLE gift_pass_batches ADD COLUMN IF NOT EXISTS token_contract_id VARCHAR(56);
+ALTER TABLE gift_pass_batches ADD COLUMN IF NOT EXISTS destination_wallet VARCHAR(56);
+ALTER TABLE gift_pass_batches ADD COLUMN IF NOT EXISTS payment_memo CHAR(64);
+ALTER TABLE gift_pass_batches ADD COLUMN IF NOT EXISTS plan_name TEXT;
+-- The old tables had no payment verifier. Those entries cannot establish paid entitlements.
+UPDATE gift_pass_batches SET payment_status = 'invalidated', payment_tx_hash = NULL
+    WHERE amount_units IS NULL;
+UPDATE gift_pass_codes SET state = 'revoked'
+    WHERE batch_id IN (SELECT id FROM gift_pass_batches WHERE payment_status <> 'confirmed');
+ALTER TABLE gift_pass_codes DROP COLUMN IF EXISTS claim_url;
+CREATE UNIQUE INDEX IF NOT EXISTS gift_pass_batches_confirmed_tx_idx
+    ON gift_pass_batches (lower(payment_tx_hash)) WHERE payment_tx_hash IS NOT NULL;
+
+-- Retain only non-secret audit metadata from the old, unverified schema.
+CREATE TABLE IF NOT EXISTS gift_pass_legacy_audit (
+    id UUID PRIMARY KEY,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    plan_name TEXT,
+    months INTEGER,
+    amount NUMERIC,
+    created_at TIMESTAMPTZ,
+    invalidated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+DO $$
+BEGIN
+    IF to_regclass('public.gift_passes') IS NOT NULL THEN
+        INSERT INTO gift_pass_legacy_audit (id, merchant_id, plan_name, months, amount, created_at)
+            SELECT id, merchant_id, plan_name, months, amount, created_at FROM gift_passes
+            ON CONFLICT (id) DO NOTHING;
+        DROP TABLE gift_passes;
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION confirm_paid_gift_batch(
+    p_merchant_id UUID, p_batch_id UUID, p_tx_hash TEXT, p_code_hashes JSONB
+) RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    b gift_pass_batches%ROWTYPE;
+    code_row gift_pass_codes%ROWTYPE;
+    hash TEXT;
+    passes JSONB := '[]'::JSONB;
+BEGIN
+    SELECT * INTO b FROM gift_pass_batches
+        WHERE id = p_batch_id AND merchant_id = p_merchant_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'gift_batch_not_found' USING ERRCODE = 'P0002'; END IF;
+    IF b.payment_status <> 'pending' THEN
+        RAISE EXCEPTION 'gift_batch_already_finalized' USING ERRCODE = '23505';
+    END IF;
+    IF b.amount_units IS NULL OR b.amount_units <= 0
+        OR b.token_contract_id IS NULL OR b.destination_wallet IS NULL OR b.payment_memo IS NULL
+        OR b.quantity NOT BETWEEN 1 AND 100 OR b.months NOT BETWEEN 1 AND 120
+        OR p_tx_hash IS NULL OR p_code_hashes IS NULL
+        OR p_tx_hash !~ '^[a-f0-9]{64}$'
+        OR jsonb_typeof(p_code_hashes) <> 'array' THEN
+        RAISE EXCEPTION 'invalid_gift_payment_evidence' USING ERRCODE = '23514';
+    END IF;
+    IF jsonb_array_length(p_code_hashes) <> b.quantity THEN
+        RAISE EXCEPTION 'gift_code_count_mismatch' USING ERRCODE = '23514';
+    END IF;
+    UPDATE gift_pass_batches SET payment_status = 'confirmed',
+        payment_tx_hash = p_tx_hash, paid_at = NOW() WHERE id = b.id;
+    FOR hash IN SELECT jsonb_array_elements_text(p_code_hashes) LOOP
+        IF hash IS NULL OR hash !~ '^[a-f0-9]{64}$' THEN
+            RAISE EXCEPTION 'invalid_gift_code_hash' USING ERRCODE = '23514';
+        END IF;
+        INSERT INTO gift_pass_codes (
+            batch_id, code_hash, merchant_id, plan_id, months, amount, expires_at
+        ) VALUES (
+            b.id, hash, b.merchant_id, b.plan_id, b.months,
+            b.total_amount / b.quantity, NOW() + make_interval(months => GREATEST(b.months, 12))
+        ) RETURNING * INTO code_row;
+        passes := passes || jsonb_build_array((to_jsonb(code_row) - 'code_hash') || jsonb_build_object('plan_name', b.plan_name));
+    END LOOP;
+    RETURN jsonb_build_object('passes', passes);
+END;
+$$;
+
+CREATE TABLE IF NOT EXISTS gift_pass_entitlements (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    gift_pass_code_id UUID NOT NULL UNIQUE REFERENCES gift_pass_codes(id) ON DELETE RESTRICT,
+    gift_pass_batch_id UUID NOT NULL REFERENCES gift_pass_batches(id) ON DELETE RESTRICT,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    plan_id UUID NOT NULL REFERENCES plans(id) ON DELETE RESTRICT,
+    subscription_id UUID NOT NULL REFERENCES subscriptions(id) ON DELETE RESTRICT,
+    recipient_wallet_address VARCHAR(255) NOT NULL,
+    months INTEGER NOT NULL CHECK (months BETWEEN 1 AND 120),
+    amount NUMERIC NOT NULL CHECK (amount > 0),
+    payment_tx_hash VARCHAR(255) NOT NULL,
+    starts_at TIMESTAMPTZ NOT NULL,
+    prepaid_until TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS gift_pass_entitlements_subscription_idx
+    ON gift_pass_entitlements (subscription_id, prepaid_until);
+CREATE INDEX IF NOT EXISTS gift_pass_entitlements_wallet_idx
+    ON gift_pass_entitlements (recipient_wallet_address, created_at DESC);
+
+CREATE OR REPLACE FUNCTION claim_paid_gift_pass(p_code_hash TEXT, p_wallet TEXT)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    code_row gift_pass_codes%ROWTYPE;
+    batch_row gift_pass_batches%ROWTYPE;
+    plan_row plans%ROWTYPE;
+    subscription_row subscriptions%ROWTYPE;
+    entitlement_id UUID;
+    base_date TIMESTAMPTZ;
+    prepaid_until TIMESTAMPTZ;
+    has_subscription BOOLEAN;
+BEGIN
+    IF p_wallet IS NULL OR p_wallet !~ '^G[A-Z2-7]{55}$' THEN RETURN NULL; END IF;
+
+    SELECT * INTO code_row FROM gift_pass_codes
+        WHERE code_hash = p_code_hash AND state = 'unclaimed' AND expires_at > NOW()
+        FOR UPDATE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+
+    SELECT * INTO batch_row FROM gift_pass_batches
+        WHERE id = code_row.batch_id AND payment_status = 'confirmed'
+        FOR SHARE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    SELECT * INTO plan_row FROM plans WHERE id = code_row.plan_id FOR SHARE;
+    IF NOT FOUND OR plan_row.interval_seconds <= 0 OR code_row.months NOT BETWEEN 1 AND 120 THEN RETURN NULL; END IF;
+
+    SELECT * INTO subscription_row FROM subscriptions
+        WHERE plan_id = code_row.plan_id
+          AND customer_wallet_address = p_wallet
+          AND status <> 'cancelled'
+        ORDER BY created_at DESC
+        LIMIT 1
+        FOR UPDATE;
+    has_subscription := FOUND;
+    base_date := GREATEST(COALESCE(subscription_row.next_billing_date, NOW()), NOW());
+    prepaid_until := base_date + make_interval(secs => plan_row.interval_seconds::DOUBLE PRECISION * code_row.months);
+
+    IF has_subscription THEN
+        UPDATE subscriptions SET
+            status = 'active',
+            next_billing_date = prepaid_until,
+            retry_count = 0,
+            dunning_status = NULL,
+            next_dunning_retry_at = NULL,
+            last_failure = NULL,
+            metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                'gift_pass', jsonb_build_object('code_id', code_row.id, 'months', code_row.months, 'prepaid_until', prepaid_until)
+            )
+        WHERE id = subscription_row.id
+        RETURNING * INTO subscription_row;
+    ELSE
+        INSERT INTO subscriptions (
+            plan_id, customer_wallet_address, status, next_billing_date, agreed_usdc_amount, metadata
+        ) VALUES (
+            code_row.plan_id, p_wallet, 'active', prepaid_until, plan_row.usdc_amount,
+            jsonb_build_object('gift_pass', jsonb_build_object('code_id', code_row.id, 'months', code_row.months, 'prepaid_until', prepaid_until))
+        ) RETURNING * INTO subscription_row;
+    END IF;
+
+    INSERT INTO gift_pass_entitlements (
+        gift_pass_code_id, gift_pass_batch_id, merchant_id, plan_id, subscription_id,
+        recipient_wallet_address, months, amount, payment_tx_hash, starts_at, prepaid_until
+    ) VALUES (
+        code_row.id, code_row.batch_id, code_row.merchant_id, code_row.plan_id, subscription_row.id,
+        p_wallet, code_row.months, code_row.amount, batch_row.payment_tx_hash, base_date, prepaid_until
+    ) RETURNING id INTO entitlement_id;
+
+    UPDATE gift_pass_codes SET state = 'claimed', claimed_by_wallet = p_wallet, claimed_at = NOW()
+        WHERE id = code_row.id
+        RETURNING * INTO code_row;
+    RETURN (to_jsonb(code_row) - 'code_hash') || jsonb_build_object(
+        'subscription_id', subscription_row.id,
+        'entitlement_id', entitlement_id,
+        'starts_at', base_date,
+        'prepaid_until', prepaid_until,
+        'next_billing_date', subscription_row.next_billing_date,
+        'gift_payment_tx_hash', batch_row.payment_tx_hash
+    );
+END;
+$$;
+
+ALTER TABLE gift_pass_batches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gift_pass_codes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gift_pass_claim_rate_limits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gift_pass_legacy_audit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gift_pass_entitlements ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE gift_pass_batches, gift_pass_codes, gift_pass_claim_rate_limits, gift_pass_legacy_audit, gift_pass_entitlements FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON gift_pass_batches, gift_pass_codes, gift_pass_claim_rate_limits, gift_pass_legacy_audit, gift_pass_entitlements TO service_role;
+REVOKE ALL ON FUNCTION confirm_paid_gift_batch(UUID, UUID, TEXT, JSONB), claim_paid_gift_pass(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION confirm_paid_gift_batch(UUID, UUID, TEXT, JSONB), claim_paid_gift_pass(TEXT, TEXT) TO service_role;
+
+-- snapshot: 20261221001100_plan_migrations.sql
+ALTER TABLE plans ADD COLUMN IF NOT EXISTS deprecated_for_migration BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE plans ADD COLUMN IF NOT EXISTS migration_sunset_at TIMESTAMPTZ;
+ALTER TABLE plans ADD COLUMN IF NOT EXISTS migration_target_plan_id UUID REFERENCES plans(id);
+
+-- Serialize new signups with deprecation, including coupon subscription inserts.
+CREATE OR REPLACE FUNCTION reject_deprecated_plan_signup()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE deprecated BOOLEAN;
+BEGIN
+    SELECT deprecated_for_migration INTO deprecated FROM plans WHERE id = NEW.plan_id FOR SHARE;
+    IF deprecated THEN RAISE EXCEPTION 'plan_closed_for_migration' USING ERRCODE = '23514'; END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS reject_deprecated_plan_signup ON subscriptions;
+CREATE TRIGGER reject_deprecated_plan_signup BEFORE INSERT ON subscriptions
+    FOR EACH ROW EXECUTE FUNCTION reject_deprecated_plan_signup();
+
+CREATE TABLE IF NOT EXISTS plan_migration_campaigns (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    legacy_plan_id UUID NOT NULL REFERENCES plans(id) ON DELETE RESTRICT,
+    target_plan_id UUID NOT NULL REFERENCES plans(id) ON DELETE RESTRICT,
+    legacy_plan_name TEXT NOT NULL,
+    target_plan_name TEXT NOT NULL,
+    legacy_amount_units NUMERIC NOT NULL CHECK (legacy_amount_units > 0),
+    target_amount_units NUMERIC NOT NULL CHECK (target_amount_units > 0),
+    effective_amount_units NUMERIC NOT NULL CHECK (effective_amount_units > 0),
+    interval_seconds BIGINT NOT NULL CHECK (interval_seconds > 0),
+    discount_percent INTEGER NOT NULL CHECK (discount_percent BETWEEN 0 AND 90),
+    merchant_wallet VARCHAR(56) NOT NULL,
+    contract_id VARCHAR(56) NOT NULL,
+    token_contract_id VARCHAR(56) NOT NULL,
+    network_passphrase TEXT NOT NULL,
+    sunset_at TIMESTAMPTZ NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (legacy_plan_id <> target_plan_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS plan_migrations_open_legacy_idx
+    ON plan_migration_campaigns (merchant_id, legacy_plan_id) WHERE status = 'active';
+
+CREATE TABLE IF NOT EXISTS plan_migration_subscribers (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    campaign_id UUID NOT NULL REFERENCES plan_migration_campaigns(id) ON DELETE CASCADE,
+    subscription_id UUID NOT NULL REFERENCES subscriptions(id) ON DELETE RESTRICT,
+    wallet_address VARCHAR(56) NOT NULL,
+    link_nonce UUID NOT NULL DEFAULT gen_random_uuid(),
+    status VARCHAR(16) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'migrated')),
+    allowance_tx_hash CHAR(64) UNIQUE,
+    vault_tx_hash CHAR(64) UNIQUE,
+    migrated_at TIMESTAMPTZ,
+    UNIQUE (campaign_id, subscription_id),
+    CHECK (status <> 'migrated' OR (allowance_tx_hash IS NOT NULL AND vault_tx_hash IS NOT NULL AND migrated_at IS NOT NULL))
+);
+
+CREATE OR REPLACE FUNCTION create_plan_migration(
+    p_merchant_id UUID, p_legacy_plan_id UUID, p_target_plan_id UUID,
+    p_discount_percent INTEGER, p_sunset_at TIMESTAMPTZ,
+    p_contract_id VARCHAR, p_token_id VARCHAR, p_network TEXT
+) RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    legacy plans%ROWTYPE;
+    target plans%ROWTYPE;
+    merchant merchants%ROWTYPE;
+    v_campaign_id UUID;
+    effective NUMERIC;
+BEGIN
+    SELECT * INTO merchant FROM merchants WHERE id = p_merchant_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'merchant_not_found' USING ERRCODE = 'P0002'; END IF;
+    SELECT * INTO legacy FROM plans WHERE id = p_legacy_plan_id AND merchant_id = p_merchant_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'legacy_plan_not_found' USING ERRCODE = 'P0002'; END IF;
+    SELECT * INTO target FROM plans WHERE id = p_target_plan_id AND merchant_id = p_merchant_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'target_plan_not_found' USING ERRCODE = 'P0002'; END IF;
+    IF p_discount_percent IS NULL OR p_sunset_at IS NULL OR legacy.id = target.id OR p_discount_percent NOT BETWEEN 0 AND 90 OR p_sunset_at <= NOW()
+       OR COALESCE(legacy.currency, 'USDC') <> 'USDC' OR COALESCE(target.currency, 'USDC') <> 'USDC'
+       OR legacy.usdc_amount <= 0 OR target.usdc_amount <= 0 OR target.interval_seconds <= 0
+       OR trunc(legacy.usdc_amount) <> legacy.usdc_amount OR trunc(target.usdc_amount) <> target.usdc_amount
+       OR target.deprecated_for_migration THEN
+        RAISE EXCEPTION 'invalid_plan_migration_terms' USING ERRCODE = '23514';
+    END IF;
+    effective := floor(target.usdc_amount * (100 - p_discount_percent) / 100);
+    IF effective <= 0 THEN RAISE EXCEPTION 'invalid_migration_amount' USING ERRCODE = '23514'; END IF;
+    INSERT INTO plan_migration_campaigns (
+        merchant_id, legacy_plan_id, target_plan_id, legacy_plan_name, target_plan_name,
+        legacy_amount_units, target_amount_units, effective_amount_units, interval_seconds,
+        discount_percent, merchant_wallet, contract_id, token_contract_id, network_passphrase, sunset_at
+    ) VALUES (
+        p_merchant_id, legacy.id, target.id, legacy.name, target.name,
+        legacy.usdc_amount, target.usdc_amount, effective, target.interval_seconds,
+        p_discount_percent, merchant.wallet_address, p_contract_id, p_token_id, p_network, p_sunset_at
+    ) RETURNING id INTO v_campaign_id;
+    INSERT INTO plan_migration_subscribers (campaign_id, subscription_id, wallet_address)
+        SELECT v_campaign_id, s.id, s.customer_wallet_address FROM subscriptions s
+        WHERE s.plan_id = legacy.id AND s.status = 'active';
+    UPDATE plans SET deprecated_for_migration = TRUE, migration_sunset_at = p_sunset_at,
+        migration_target_plan_id = target.id WHERE id = legacy.id;
+    RETURN v_campaign_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION confirm_plan_migration(
+    p_record_id UUID, p_allowance_hash TEXT, p_vault_hash TEXT, p_next_billing_at TIMESTAMPTZ
+) RETURNS BOOLEAN LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE r plan_migration_subscribers%ROWTYPE; c plan_migration_campaigns%ROWTYPE;
+BEGIN
+    SELECT * INTO r FROM plan_migration_subscribers WHERE id = p_record_id FOR UPDATE;
+    IF NOT FOUND THEN RETURN FALSE; END IF;
+    IF r.status = 'migrated' THEN
+        RETURN r.allowance_tx_hash = p_allowance_hash AND r.vault_tx_hash = p_vault_hash;
+    END IF;
+    SELECT * INTO c FROM plan_migration_campaigns WHERE id = r.campaign_id FOR UPDATE;
+    IF c.status <> 'active' OR c.sunset_at <= NOW() OR p_next_billing_at IS NULL
+       OR p_allowance_hash IS NULL OR p_vault_hash IS NULL
+       OR p_allowance_hash !~ '^[a-f0-9]{64}$' OR p_vault_hash !~ '^[a-f0-9]{64}$'
+       OR p_allowance_hash = p_vault_hash THEN RETURN FALSE; END IF;
+    UPDATE subscriptions SET plan_id = c.target_plan_id, agreed_usdc_amount = c.effective_amount_units,
+        next_billing_date = p_next_billing_at
+        WHERE id = r.subscription_id AND plan_id = c.legacy_plan_id
+          AND customer_wallet_address = r.wallet_address AND status = 'active';
+    IF NOT FOUND THEN RETURN FALSE; END IF;
+    UPDATE plan_migration_subscribers SET status = 'migrated', allowance_tx_hash = p_allowance_hash,
+        vault_tx_hash = p_vault_hash, migrated_at = NOW() WHERE id = r.id;
+    IF NOT EXISTS (SELECT 1 FROM plan_migration_subscribers WHERE campaign_id = c.id AND status = 'pending') THEN
+        UPDATE plan_migration_campaigns SET status = 'completed' WHERE id = c.id;
+    END IF;
+    RETURN TRUE;
+END;
+$$;
+
+ALTER TABLE plan_migration_campaigns ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plan_migration_subscribers ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE plan_migration_campaigns, plan_migration_subscribers FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON plan_migration_campaigns, plan_migration_subscribers TO service_role;
+REVOKE ALL ON FUNCTION create_plan_migration(UUID, UUID, UUID, INTEGER, TIMESTAMPTZ, VARCHAR, VARCHAR, TEXT),
+    confirm_plan_migration(UUID, TEXT, TEXT, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION create_plan_migration(UUID, UUID, UUID, INTEGER, TIMESTAMPTZ, VARCHAR, VARCHAR, TEXT),
+    confirm_plan_migration(UUID, TEXT, TEXT, TIMESTAMPTZ) TO service_role;
+
+-- snapshot: 20261221001200_webhook_delivery_evidence.sql
+ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS request_body TEXT;
+ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS response_headers JSONB;
+ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS latency_ms INTEGER CHECK (latency_ms >= 0);
+
+-- snapshot: 20261221001300_paid_gift_entitlements.sql
+-- The claim function and entitlement table are defined above with the secure gift snapshot.
+-- END VERSIONED MIGRATION SNAPSHOT

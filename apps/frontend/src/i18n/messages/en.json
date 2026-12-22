@@ -269,9 +269,18 @@
       "errors": {
         "nameRequired": "Please enter a name.",
         "walletInvalid": "Enter a valid Stellar public key (starts with G, 56 characters).",
-        "walletDuplicate": "This wallet is already on the team."
-      }
-    }
+        "walletDuplicate": "This wallet is already on the team.",
+        "server": "Could not send the invite: {message}"
+      },
+      "submitting": "Sending…"
+    },
+    "loading": "Loading team members…",
+    "loadFailed": "Could not load the team: {message}",
+    "retry": "Retry",
+    "changeRole": "Change role",
+    "roleChangeFailed": "Could not change the role: {message}",
+    "removeFailed": "Could not remove the member: {message}",
+    "demoNotice": "Demo mode: this team is saved only in this browser."
   },
   "Checkout": {
     "loading": "Loading secure checkout…",
@@ -334,5 +343,19 @@
       "cooldown": "A reminder was already sent in the last 24 hours.",
       "dismiss": "Dismiss"
     }
+  },
+  "RetentionView": {
+    "title": "Cohort retention",
+    "subtitle": "Month-end retention from immutable subscriber lifecycle history. Current status is never projected backwards.",
+    "planIdLabel": "Plan ID",
+    "allPlansPlaceholder": "All plans",
+    "acquiredAfterLabel": "Acquired after",
+    "acquiredBeforeLabel": "Acquired before",
+    "loadingHistory": "Loading history…",
+    "cohortColumn": "Cohort",
+    "acquiredColumn": "Acquired",
+    "noCohorts": "No cohorts match these filters.",
+    "drilldownTitle": "Churn drilldown",
+    "noChurnedWallets": "No churned wallets in this cell."
   }
 }

@@ -49,6 +49,7 @@ import { CustomerDetailDrawer } from "../drawers/customer-detail-drawer";
 import { RefillReminderDrawer } from "../drawers/refill-reminder-drawer";
 import { PastDueResolutionModal } from "../modals/past-due-resolution-modal";
 import { retrySignedPull } from "@/lib/billing-resolution";
+import { compareNextPull } from "@/lib/subscriber-sort";
 
 // Demo dates are relative to page load so health scoring stays meaningful.
 const demoInDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
@@ -96,6 +97,7 @@ export const INITIAL_SUBSCRIBERS: SubscriberRecord[] = [
     network: "stellar-testnet",
     status: "pending_pull",
     nextPullDate: "Due Now",
+    nextBillingAt: demoInDays(0),
     totalSettled: 400.0,
     joinedDate: "Apr 11, 2026",
   },
@@ -123,6 +125,7 @@ export const INITIAL_SUBSCRIBERS: SubscriberRecord[] = [
     network: "stellar-testnet",
     status: "past_due",
     nextPullDate: "Retry in 2d",
+    nextDunningRetryAt: demoInDays(2),
     totalSettled: 30.0,
     joinedDate: "Aug 01, 2026",
     dunningStatus: "pending",
@@ -283,6 +286,7 @@ export function SubscribersView() {
               ...s,
               status: "active",
               nextPullDate: "In 30 days",
+              nextBillingAt: demoInDays(30),
               totalSettled: s.totalSettled + s.amount,
             };
             if (selectedSubscriber?.id === sub.id) {
@@ -326,6 +330,7 @@ export function SubscribersView() {
               ...s,
               status: "active",
               nextPullDate: "In 30 days",
+              nextBillingAt: demoInDays(30),
               totalSettled: s.totalSettled + s.amount,
             };
           }
@@ -393,6 +398,7 @@ export function SubscribersView() {
               ...s,
               status: "active",
               nextPullDate: "In 30 days",
+              nextBillingAt: demoInDays(30),
               totalSettled: s.totalSettled + s.amount,
             };
           }
@@ -501,6 +507,7 @@ export function SubscribersView() {
 
     // Multi-Column Sorting
     result.sort((a, b) => {
+      if (sortField === "nextPullDate") return compareNextPull(a, b, sortDirection);
       let valA: string | number = "";
       let valB: string | number = "";
       if (sortField === "walletAddress") {
@@ -515,9 +522,6 @@ export function SubscribersView() {
       } else if (sortField === "totalSettled") {
         valA = a.totalSettled;
         valB = b.totalSettled;
-      } else if (sortField === "nextPullDate") {
-        valA = a.nextPullDate.toLowerCase();
-        valB = b.nextPullDate.toLowerCase();
       }
 
       if (valA < valB) return sortDirection === "asc" ? -1 : 1;
@@ -1211,7 +1215,14 @@ export function SubscribersView() {
                   return (
                     <tr
                       key={sub.id}
+                      tabIndex={0}
                       onClick={() => handleOpenDrawer(sub)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleOpenDrawer(sub);
+                        }
+                      }}
                       className={`hover:bg-neutral-50/70 transition-colors cursor-pointer group ${
                         isSelected ? "bg-neutral-50/80" : ""
                       }`}
@@ -1228,7 +1239,7 @@ export function SubscribersView() {
 
                       {/* Customer Address & Copy */}
                       <td className="py-4 px-4">
-                        <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                           <span
                             className={`w-2 h-2 rounded-full shrink-0 ${
                               isCancelled

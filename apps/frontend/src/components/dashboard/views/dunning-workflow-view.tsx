@@ -191,7 +191,6 @@ export default function DunningWorkflowView() {
                 <span className="block">{STEP_TYPE_LABELS[step.step_type]}</span>
                 <span className="block text-xs text-neutral-500">
                   {step.retry_pull ? "Retries pull" : "No retry"}
-                  {step.step_type === "grace_discount" && step.grace_discount_pct !== undefined ? ` · ${step.grace_discount_pct}% off` : ""}
                 </span>
               </button>
             </li>
@@ -222,7 +221,7 @@ export default function DunningWorkflowView() {
               value={active.step_type}
               onChange={(e) => {
                 const step_type = e.target.value as DunningStepType;
-                patchActive({ step_type, grace_discount_pct: step_type === "grace_discount" ? active.grace_discount_pct ?? 10 : undefined });
+                patchActive(step_type === "final_attempt" ? { step_type, retry_pull: true } : { step_type });
               }}
               className="mt-1 w-full rounded border px-3 py-2"
             >
@@ -232,22 +231,8 @@ export default function DunningWorkflowView() {
             </select>
           </label>
 
-          {active.step_type === "grace_discount" && (
-            <label className="block text-sm">
-              Grace discount (%)
-              <input
-                type="number"
-                min={0}
-                max={100}
-                value={active.grace_discount_pct ?? ""}
-                onChange={(e) => patchActive({ grace_discount_pct: Number(e.target.value) })}
-                className="mt-1 w-full rounded border px-3 py-2"
-              />
-            </label>
-          )}
-
           <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={active.retry_pull} onChange={(e) => patchActive({ retry_pull: e.target.checked })} />
+            <input type="checkbox" checked={active.retry_pull} disabled={active.step_type === "final_attempt"} onChange={(e) => patchActive({ retry_pull: e.target.checked })} />
             Retry the pull on this day
           </label>
 

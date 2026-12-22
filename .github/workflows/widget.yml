@@ -11,6 +11,21 @@ on:
     paths:
       - "packages/checkout-widget/**"
       - ".github/workflows/widget.yml"
+name: Checkout widget
+
+on:
+  pull_request:
+    paths:
+      - "packages/checkout-widget/**"
+      - ".github/workflows/widget.yml"
+      - ".nvmrc"
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/checkout-widget/**"
+      - ".github/workflows/widget.yml"
+      - ".nvmrc"
 
 permissions:
   contents: read
@@ -18,6 +33,7 @@ permissions:
 jobs:
   widget:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: packages/checkout-widget
@@ -26,11 +42,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: packages/checkout-widget/package-lock.json
       - name: Install dependencies
         run: npm ci
-      - name: Unit tests
+      - name: Test
         run: npm test
-      - name: Production build
+      - name: Build
         run: npm run build

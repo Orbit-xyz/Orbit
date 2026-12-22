@@ -38,7 +38,7 @@ function randomChunk(length: number): string {
 }
 
 export function generateClaimCode(): string {
-  return `ORB-${randomChunk(4)}-${randomChunk(4)}`;
+  return `DEMO-ORB-${randomChunk(4)}-${randomChunk(4)}`;
 }
 
 export function totalPassPrice(monthlyAmount: number, months: number, quantity: number): number {
@@ -62,7 +62,9 @@ export function createGiftPasses(input: {
   months: number;
   quantity: number;
   origin?: string;
+  demo?: boolean;
 }): GiftPass[] {
+  if (input.demo !== true) throw new Error('Live gift passes must be issued by the backend after confirmed payment.');
   const { plan, months, quantity, origin } = input;
   const now = new Date();
   return Array.from({ length: quantity }, () => {

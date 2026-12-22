@@ -1,0 +1,60 @@
+name: E2E Tests
+
+on:
+  pull_request:
+    paths:
+      - 'contracts/**'
+      - 'apps/backend/**'
+      - 'packages/contract-sdk/**'
+      - 'e2e/**'
+      - '.github/workflows/e2e-tests.yml'
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/backend/package-lock.json
+
+      - name: Install E2E dependencies
+        run: npm ci
+
+      - name: Install backend dependencies
+        run: npm ci --prefix apps/backend
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+
+      - name: Build contract
+        working-directory: contracts/soroban
+        run: cargo build --locked --target wasm32v1-none --release
+
+      - name: Run E2E tests
+        run: npm run test:e2e
+        env:
+          NODE_PATH: apps/backend/node_modules
+          NODE_ENV: test
+          LOG_LEVEL: debug
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-test-results
+          path: e2e/results/

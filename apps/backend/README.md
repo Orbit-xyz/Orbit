@@ -1,6 +1,6 @@
 # Orbit Merchant API
 
-See [Merchant operations](../../Docs/MERCHANT_OPERATIONS.md) for the persistent
+See [Merchant operations](../../docs/MERCHANT_OPERATIONS.md) for the persistent
 event indexer, `/health/ready`, federated `/graphql` API, wallet authentication,
 billing recovery endpoints, and required migrations for existing databases.
 
@@ -53,6 +53,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `RECURRING_PULLS_ENABLED` | Starts the recurring pull daemon only when explicitly set to `true`; requires the relayer and the recurring-pull migration | `false` |
 | `RECURRING_PULL_SIGNER_URL` | HTTPS endpoint for the merchant-controlled signer/HSM gateway; receives a scoped pull authorization, never a private key | `https://signer.example/sign` |
 | `RECURRING_PULL_SIGNER_TOKEN` | Bearer token used to authenticate requests to the configured signer | `******` |
+| `DUNNING_INTERVAL_MS` | How often due dunning steps run while the recurring pull worker is enabled (#488) | `3600000` |
 | `RECURRING_PULL_INTERVAL_MS` | Delay between daemon scans (defaults to 30000 ms) | `30000` |
 | `RECURRING_PULL_MAX_ATTEMPTS` | Maximum submission attempts per cycle, including the first attempt (defaults to 4) | `4` |
 | `RELAYER_RATE_LIMIT_MAX` / `RELAYER_RATE_LIMIT_WINDOW_MS` | Relay requests allowed per merchant per window (defaults to 10 per 60000 ms) | `10` |
@@ -60,9 +61,12 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `RELAYER_ALLOWED_TOKEN_CONTRACTS` | Comma-separated token contracts a sponsored vault may use and `approve` may be called on (defaults to `USDC_CONTRACT_ID`). With neither set, nothing is sponsored | `C...,C...` |
 | `RELAYER_ALLOWED_TRUSTLINE_ASSETS` | Comma-separated `CODE:ISSUER` assets a sponsored transaction may add a trustline for (defaults to none) | `USDC:GA5Z...` |
 | `RELAYER_SPONSOR_RATE_LIMIT_MAX` / `RELAYER_SPONSOR_RATE_LIMIT_WINDOW_MS` | `POST /api/relayer/sponsor` requests allowed per client IP per window (defaults to 5 per 60000 ms) | `5` |
+| `HANDOVER_IP_RATE_LIMIT_MAX` / `HANDOVER_IP_RATE_LIMIT_WINDOW_MS` | `POST /handover/sessions` requests allowed per client IP per window (defaults to 10 per 60000 ms). One IP can also hold at most 5 open sessions at once | `10` |
+| `HANDOVER_PLAN_RATE_LIMIT_MAX` / `HANDOVER_PLAN_RATE_LIMIT_WINDOW_MS` | `POST /handover/sessions` requests allowed per plan per window (defaults to 60 per 60000 ms) | `60` |
 | `ORACLE_SYNC_INTERVAL_MS` | Background worker refresh interval for the fiat → USDC rate cache (defaults to 300000 = 5 min) | `300000` |
 | `ORACLE_SLIPPAGE_TOLERANCE_BPS` | Maximum rate movement from a subscription's quoted rate that a fiat pull may settle at (defaults to 200 = 2%) | `200` |
 | `ORACLE_FETCH_TIMEOUT_MS` | Price feed request timeout in milliseconds (defaults to 6000) | `6000` |
+| `ORACLE_MAX_RATE_AGE_SECONDS` | Oldest cached rate a fiat pull may be priced with (defaults to 900). An older rate triggers a live sync; if that fails the pull is refused with 503. Alert on `orbit_exchange_rate_stale_total` | `900` |
 | `SPLIT_RELAYER_SECRET_KEY` | Account that signs on-chain payout-split transfers; falls back to `RELAYER_SECRET_KEY`. Splits stay pending when unset | `S...` |
 | `SPLIT_TOKEN_CONTRACT_ID` | Stellar Asset Contract used for split payouts; falls back to `USDC_CONTRACT_ID` | `C...` |
 | `PRICE_INDEXATION_INTERVAL_MS` | Delay between price indexation worker runs (defaults to 900000 = 15 min) | `900000` |
@@ -73,6 +77,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `WEBHOOK_RETRY_BASE_MS` / `WEBHOOK_RETRY_MAX_MS` | Base and maximum retry backoff; delays double per attempt with jitter (defaults to 30000 / 1800000) | `30000` |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token used for configured webhook-failure alert channels | `123456:bot-token` |
 | `RELAYER_SEQUENCE_LOCK_TTL_MS` | Redis lease duration for serializing submissions from a source account (defaults to 600000) | `600000` |
+| `ORBIT_ENABLE_DEV_FAUCET` | Explicitly enable the testnet faucet outside production; disabled by default | `false` |
 | `DEV_FRIENDBOT_URL` | Friendbot used by `POST /api/dev/fund` (defaults to the public testnet Friendbot) | `https://friendbot.stellar.org` |
 | `DEV_FUND_HORIZON_URL` | Horizon used for the dev USDC trustline (defaults to `HORIZON_URL`, else testnet Horizon) | `https://horizon-testnet.stellar.org` |
 | `DEV_USDC_ISSUER` | USDC issuer the dev trustline points at (defaults to Circle's testnet issuer) | `GBBD47...LFLA5` |
@@ -111,14 +116,43 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `GET/PUT` | `/notification-templates/:type` | API key | Manage transactional templates |
 | `POST` | `/notification-templates/:type/test` | API key | Send a real test email to the merchant address |
 | `GET` | `/rates` | Public | Supported fiat → USDC pairs with their newest cached rate |
+| `GET` | `/api/rates` | Public | Cached Stellar asset rates with freshness headers |
+| `GET` | `/audit-logs` | API key | Query merchant audit log entries |
+| `POST` | `/dunning/process` | API key | Execute dunning retries for past-due subscriptions |
+| `POST` | `/subscriptions/:id/recovery-link` | API key | Generate a recovery link for a subscription |
+| `POST` | `/subscriptions/:id/cancel` | API key | Cancel a subscription and revoke credentials |
+| `POST` | `/subscriptions/:id/refund` | API key | Record a subscription refund and emit webhook |
+| `GET` | `/subscriptions/:id/timeline` | API key | Fetch lifecycle event timeline for a subscription |
+| `PUT` | `/webhooks/:id` | API key | Update a webhook endpoint |
+| `DELETE` | `/webhooks/:id` | API key | Delete a webhook endpoint |
+| `GET` | `/webhooks/deliveries` | API key | List webhook delivery attempts |
+| `POST` | `/webhooks/deliveries/:id/resend` | API key | Re-send a specific webhook delivery |
+| `POST` | `/webhooks/test` | API key | Dispatch a test webhook event |
+| `POST` | `/webhooks/:id/rotate-secret` | API key | Rotate a webhook signing secret without downtime |
+| `POST` | `/webhooks/:id/verify` | API key | Verify a webhook endpoint challenge |
+| `POST` | `/webhooks/:id/backfill` | API key | Replay historical events to a webhook |
+| `GET` | `/api/verify/invoice/:invoiceId` | API key | Verify invoice cryptographic hash and settlement |
+| `GET` | `/merchant/profile` | API key | Fetch authenticated merchant profile and branding |
+| `PATCH` | `/merchant/profile` | API key | Update merchant profile and branding |
+| `POST` | `/simulate/quote` | Public (IP rate-limited) | Cached Soroban transaction simulation quote |
+| `GET` | `/payroll/streams` | API key | List active streaming payroll streams |
+| `POST` | `/payroll/streams/claim` | API key | Build/claim a `withdraw_from_stream` transaction |
 | `POST` | `/trigger-pull` | API key | Prepare an unsigned merchant pull transaction |
 | `POST` | `/submit-pull` | API key | Verify and submit a wallet-signed pull transaction |
 | `POST` | `/relay/prepare-pull` | API key | Get the authorization entry for a gas-sponsored pull |
 | `POST` | `/relay/submit-pull` | API key | Submit a merchant-authorized pull through the fee-bump relayer |
 | `GET` | `/relay/budget` | API key | Today's sponsored fee usage and remaining budget |
 | `POST` | `/api/relayer/sponsor` | Public (policy-checked) | Fee-bump a subscriber-signed vault-creation transaction for gasless onboarding. `/relay/sponsor-transaction` is an alias |
-| `POST` | `/subscriptions` | Public | Record a customer subscription after handshake |
+| `POST` | `/subscriptions/challenge` | Public | Issue the transaction a wallet signs to prove ownership; `409 already_subscribed` while the wallet has an open subscription to the plan |
+| `POST` | `/subscriptions` | Wallet proof | Record a customer subscription after handshake |
 | `POST` | `/api/promo/validate` | Public | Quote a promo code for a plan; refusals carry a `reason` (`invalid`, `expired`, `exhausted`, `not_applicable`). Alias of `/coupons/validate` |
+| `POST` | `/subscriptions/:id/cancel` | API key | Request a cancellation: an unsigned `merchant_cancel_vault` transaction (`202`), or `200` when no vault needs closing |
+| `POST` | `/subscriptions/:id/cancel/submit` | API key | Submit the signed transaction (`signed_xdr`) or report its hash (`tx_hash`); cancels once the vault is gone |
+| `POST` | `/subscriptions/:id/cancel/abort` | API key | The signature was rejected: restore the previous status |
+| `POST` | `/subscriptions/:id/refund` | API key | Reserve a refund of a settled payment and return the unsigned `approve` or `refund_subscriber` transaction (`202`) |
+| `GET` | `/subscriptions/:id/refunds` | API key | List a subscription's refunds and their status |
+| `POST` | `/refunds/:id/submit` | API key | Submit a signed approval or refund (`signed_xdr`), or report a hash (`tx_hash`); confirms once the on-chain refund is verified |
+| `POST` | `/refunds/:id/cancel` | API key | Release a refund that was never submitted |
 | `POST` | `/subscriptions/:id/balance-reminder` | API key | Email an at-risk subscriber a top-up link (24h cooldown per subscription) |
 | `POST` | `/api-keys` | API key | Create an API key (secret shown once) |
 | `GET` | `/api-keys` | API key | List the merchant's API keys |
@@ -132,13 +166,16 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `GET` | `/plans/:id/price-schedules` | API key | List a plan's scheduled price changes |
 | `POST` | `/plans/:id/price-schedules` | API key | Schedule a future plan price change |
 | `DELETE` | `/price-schedules/:id` | API key | Cancel a scheduled price change |
-| `POST` | `/price-schedules/process` | API key | Run the notice/apply pipeline once |
-| `POST` | `/price-reauthorizations/:token/authorize` | Public | Subscriber accepts updated allowance terms |
+| `POST` | `/price-schedules/process` | API key | Run the price change pipeline once for the caller's own schedules |
+| `GET` | `/price-reauthorizations/:token` | Public (token) | Price change shown on the approval page |
+| `POST` | `/price-reauthorizations/:token/prepare` | Public (token) | Unsigned allowance and `update_vault_terms` transactions |
+| `POST` | `/price-reauthorizations/:token/authorize` | Public (token) | Record the approval once the vault charges the new price |
 | `GET` | `/webhooks/dead-letters` | Merchant | Webhook deliveries that failed every retry (`merchant_id` query) |
 | `POST` | `/webhooks/dead-letters/:id/replay` | Merchant | Re-send a dead-lettered delivery once (`merchant_id` body) |
 | `GET` | `/metrics` | `METRICS_TOKEN` | Prometheus metrics |
+| `GET` | `/health/storage` and `/api/health/storage` | `METRICS_TOKEN` | Cached internal storage, replica and backup report |
 | `GET` | `/health` | Public | Soroban RPC sync status and `rpc_lag_ledgers`; 503 when the RPC is critically behind |
-| `POST` | `/api/dev/fund` | Dev only | Fund a testnet account via Friendbot and add the USDC trustline; not registered when `NODE_ENV=production` |
+| `POST` | `/api/dev/fund` | Opt-in testnet only | Fund a public address and return an unsigned USDC trustline transaction |
 
 ---
 
@@ -156,7 +193,7 @@ curl http://localhost:3001/subscribers -H "Authorization: Bearer orb_live_<64 he
 - A missing, malformed, unknown or revoked key returns `401 Unauthorized` with a `WWW-Authenticate: Bearer` header.
 - `last_used_at` is updated at most once a minute per key.
 
-The checkout routes (`GET /plans/:id`, `POST /subscriptions`) stay public.
+The checkout routes (`GET /plans/:id`, `POST /subscriptions`) need no API key. `POST /subscriptions` requires a [wallet proof](#5-post-subscriptions) instead.
 
 ### Issuing keys
 
@@ -182,6 +219,14 @@ curl -X DELETE http://localhost:3001/api-keys/<key id> -H "Authorization: Bearer
 ```
 
 `POST /api-keys` deliberately does not support `Idempotency-Key`, since replaying the response would require persisting the secret.
+
+### Organization roles
+
+Keys issued with `POST /organizations/:organizationId/api-keys` belong to one organization member and act with that member's role: `owner`, `admin`, `developer` or `viewer`. Merchant keys without a member, and wallet sessions, act as `owner`.
+
+- The role is loaded on every request, so a role change applies immediately, and removing a member revokes their keys (`401`).
+- Each merchant route declares the lowest role allowed to call it in [`permissions.js`](permissions.js). Viewers can only read; developers can also manage webhooks, alert channels, usage records and pulls; admins can also change plans, coupons, subscriptions, refunds, dunning and the team; only owners can create or revoke merchant keys, change payout splits, erase data or restore snapshots.
+- A route without a declared role is refused (`403`) for every non-owner key, and `test/permissions.test.js` fails until a role is declared.
 
 ### Request signatures
 
@@ -547,6 +592,30 @@ Content-Type: `application/json`
 |---|---|---|---|
 | `plan_id` | `string` (UUID) | Yes | Unique ID of the plan being subscribed to. |
 | `customer_wallet_address` | `string` | Yes | Stellar public key (`G...`) of the subscriber. |
+| `wallet_proof` | `object` | Yes | `{ challenge_id, signed_transaction }`, see below. |
+| `vault_tx_hash` | `string` | Recommended | Hash of the transaction that created the vault. See [Vault verification](#vault-verification). |
+
+#### Wallet proof
+
+1. `POST /subscriptions/challenge` with `plan_id` and `customer_wallet_address` returns `{ challenge_id, transaction, network_passphrase, expires_at }`. The transaction has sequence number 0, so it can never be submitted.
+2. Sign `transaction` with the wallet's `signTransaction` and send the result as `wallet_proof.signed_transaction`.
+
+The challenge is refused with `409 already_subscribed` while the wallet has an open subscription to the plan (#499), so a checkout that asks for it first never makes the customer sign an approval or a vault that would be refused. Send `"recovery": true` from a dunning recovery link to renew the allowance of a `past_due` subscription.
+
+A challenge is bound to one wallet and one plan, expires after 15 minutes and works once. Both routes share a per-IP limit (`SUBSCRIPTION_RATE_LIMIT_MAX`, default 20 per minute). Invalid coupon codes, here or on the coupon validation routes, are limited separately (`COUPON_FAILURE_MAX`, default 10 per 15 minutes).
+
+#### Vault verification
+
+A subscription is never active without an on-chain vault (#498). Before anything is stored, the backend checks that `vault_tx_hash` succeeded and called an Orbit `create_vault*` entrypoint for this customer and the plan's merchant (sponsored, fee-bumped transactions included). It then reads the vault with `get_vault` and compares its amount, interval and token with the plan, or with the discounted price for a coupon checkout.
+
+| Outcome | Response | Subscription |
+|---|---|---|
+| Vault verified | `201` | `active` (`pending_promo` for coupons) |
+| Transaction not final yet, RPC unavailable, or vault not visible yet | `202` with `verification.reason` | `pending_vault`, re-checked every `VAULT_VERIFICATION_INTERVAL_MS` and activated once verified, or cancelled after `VAULT_VERIFICATION_TIMEOUT_MS` (24 h) |
+| Failed transaction, a vault for another customer or merchant, other terms | `422` with `code` (`vault_transaction_failed`, `wrong_vault_transaction`, `vault_terms_mismatch`) | none |
+| `vault_tx_hash` already used by another subscription | `409 vault_transaction_used` | none |
+
+The `subscription.created` webhook, the coupon redemption count and credential issuing all happen on activation, exactly once. `npm run audit:subscription-vaults` reports active subscriptions created before this check whose vault is missing or has other terms.
 
 #### Example Request
 
@@ -555,7 +624,9 @@ curl -X POST http://localhost:3001/subscriptions \
   -H "Content-Type: application/json" \
   -d '{
     "plan_id": "e2a0b3df-2015-4672-9721-a1e94c1408d7",
-    "customer_wallet_address": "GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG"
+    "customer_wallet_address": "GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG",
+    "wallet_proof": { "challenge_id": "<challenge_id>", "signed_transaction": "<signed XDR>" },
+    "vault_tx_hash": "<64-character hex hash of the create_vault transaction>"
   }'
 ```
 
@@ -586,16 +657,79 @@ Status: `201 Created`
   }
   ```
 
+- `401 Unauthorized`
+  Returned when `wallet_proof` is missing, invalid, expired or already used (`code: "wallet_proof_required"`).
+
+- `429 Too Many Requests`
+  Returned when the IP exceeds the request or failed-coupon limit; see `Retry-After`.
+
 - `409 Conflict`
-  Returned if the customer is already subscribed to the plan (unique constraint on `(plan_id, customer_wallet_address)`).
+  Returned while the wallet has an open subscription to the plan (any status but `cancelled`). Only one open subscription per plan and wallet is allowed (partial unique index `subscriptions_open_plan_wallet_idx`); a customer who cancelled can subscribe again, with or without a coupon, and the cancelled row stays as history with its payments.
   ```json
   {
-    "error": "This wallet is already subscribed to this plan"
+    "error": "This wallet already has an open subscription to this plan. You can manage it in the customer portal.",
+    "code": "already_subscribed",
+    "subscription_id": "c1f7b9e0-1234-5678-9abc-def012345678",
+    "subscription_status": "active",
+    "portal_url": "https://useorbit.xyz/portal"
   }
   ```
 
 - `500 Internal Server Error`
   Returned if the database query fails.
+
+---
+
+### 5b. Cancelling a subscription (#501)
+
+Cancelling closes the customer's vault on-chain with `merchant_cancel_vault`, which needs only the merchant's signature. Until then the merchant could still call `pull_funds`. The API cannot sign for the merchant, so a cancellation takes two calls:
+
+1. `POST /subscriptions/:id/cancel` with an optional `{ "reason": "..." }`.
+   - `202 Accepted`: `{ status: "cancelling", transaction_xdr, network_passphrase, merchant_address, submit_url, abort_url }`. The subscription is now `cancelling`: automatic pulls, dunning retries and `/trigger-pull` stop at once.
+   - `200 OK`: no transaction was needed. Either the vault is already gone, or another open subscription of the same wallet with your plans still uses it (#481); then the vault stays open (`vault_closed: false`, `vault_kept_for`).
+2. Sign `transaction_xdr` with the merchant wallet, then `POST /subscriptions/:id/cancel/submit` with `{ "signed_xdr": "..." }`. If you submit it yourself, send `{ "tx_hash": "..." }` instead.
+   - `200 OK`: `get_vault` returns nothing for the pair. The subscription is `cancelled`, `subscription.cancelled` is sent (with `vault_closed` and `transaction_hash`) and its credentials are revoked. None of this happens earlier.
+   - `202 Accepted`: submitted but not confirmed yet; call again with the returned `tx_hash`.
+   - `422`: the transaction failed; the subscription is back to its previous status.
+
+If the merchant rejects the signature, `POST /subscriptions/:id/cancel/abort` restores the previous status. Every call can be repeated safely: a second `cancel` returns a fresh transaction, and `submit` or `cancel` on a cancelled subscription answers `200`.
+
+```bash
+curl -X POST http://localhost:3001/subscriptions/$ID/cancel -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" -d '{"reason":"customer request"}'
+# sign transaction_xdr with the merchant wallet, then:
+curl -X POST http://localhost:3001/subscriptions/$ID/cancel/submit -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" -d '{"signed_xdr":"<signed XDR>"}'
+```
+
+### 5c. Refunding a payment (#487)
+
+A refund moves tokens on-chain with the contract's `refund_subscriber`, which pulls them from the merchant wallet with `transfer_from`. The merchant signs every transaction; nothing reports a refund until it is confirmed.
+
+**Amounts are raw token units everywhere in the refund API**: USDC has 7 decimals, so `1 USDC = 10000000`. This is the unit of `plans.usdc_amount` and `payment_transactions.amount_usdc_units`. Send amounts as integers or integer strings.
+
+1. `POST /subscriptions/:id/refund` with `{ "payment_transaction_id"?, "amount"? | "prorated": true, "reason"? }`.
+   - Without `payment_transaction_id` the latest settled payment is refunded. Without `amount` the rest of that payment is refunded; `prorated: true` refunds the unused part of the cycle the payment covered.
+   - The amount is reserved against the payment for 5 minutes. A request above what is left (`refundable_units`) gets `422`; the database refuses a reservation that a parallel request already filled (`409`).
+   - `202 Accepted`: `{ refund, step, transaction_xdr, network_passphrase, merchant_address, submit_url, cancel_url }`. `step` is `approve` when the merchant's allowance to the Orbit contract is too small (a token `approve` for the amount), otherwise `refund`.
+2. Sign `transaction_xdr` with the merchant wallet and `POST /refunds/:id/submit` with `{ "signed_xdr": "..." }`. An approval is answered with `step: "refund"` and the refund transaction; sign and submit that too. A refund you submitted yourself is reported with `{ "tx_hash": "..." }`.
+   - `200 OK`: the transaction succeeded and its `subscriber_refunded` event names the expected token, merchant, customer and amount. Only then is the refund `confirmed`, the `subscription.refund` audit entry and a negative `refund` tax record written, and `payment.refunded` sent (with `refund_amount_units` and `transaction_hash`).
+   - `202 Accepted`: submitted but not confirmed yet; call again with the returned `tx_hash`.
+   - `422`: the transaction failed or does not match; the refund is `failed` and its reservation released.
+
+`POST /refunds/:id/cancel` releases a refund that was not submitted. Confirmed refunds appear as negative `refunded` rows in `/reports/transactions/export`, and GraphQL `analytics` reports `refunds`, `refundedAmount` and `netAmount`.
+
+### 5d. Dunning (#488)
+
+A failed pull puts the subscription in `past_due` and schedules the first step of the merchant's dunning workflow (`GET`/`PUT /dunning/workflow`; without a saved one, the default Day 1 / 3 / 5 / 7). Due steps run every `DUNNING_INTERVAL_MS` while `RECURRING_PULLS_ENABLED=true`, and when the merchant calls `POST /dunning/process`.
+
+- **The pull.** A step with `retry_pull`, and always the final step, asks the recurring pull worker to charge the failed billing cycle again. It uses the same leased, locked execution row as automatic pulls: a stored transaction is checked on-chain before anything new is sent, so a cycle is never charged twice.
+- **Recovered.** If the cycle is paid, the subscription returns to `active` with `dunning_status: recovered`, and `dunning.recovered` is sent.
+- **Failed.** Only a pull that really failed moves to the next step. `dunning.attempt_failed` then carries the `reason` and `transaction_hash`. A step without `retry_pull` sends `dunning.reminder_sent` instead.
+- **Deferred.** When no pull could be made (the worker is disabled, or the cycle is in flight or locked), the step is deferred to the next run and nothing is sent.
+- **Emails.** Each step's email is sent to the address the customer gave at checkout (`metadata.customer_email`). This needs the merchant's `notification_email`, plus `RESEND_API_KEY` and `NOTIFICATION_FROM_EMAIL`. Each result and webhook reports whether the email went out, and if not, why.
+- **Final attempt.** When the final pull fails, the subscription is `cancelled` (`dunning_status: exhausted`) and no further pull is made. The vault is not touched: its USDC stays the customer's. The cancellation email tells the customer this, with a link to the portal where they can close the vault. `subscription.cancelled` carries `vault: { state: "open", funds: "remain_with_customer", close_via: "customer_portal" }`.
+- **No grace discount.** The builder no longer offers one: the contract always pulls the plan's fixed amount, so a discount could not be applied. A step saved earlier as `grace_discount` runs as a recovery-link step, with copy that promises no discount.
 
 ---
 
@@ -609,17 +743,18 @@ npm run reconcile             # poll every RECONCILE_INTERVAL_MS
 npm run reconcile -- --once   # single run, exits non-zero if any errors occurred (for cron)
 ```
 
-Each run performs two passes:
+Each run performs three passes:
 
-1. **Event ingestion**: reads `vault_created`, `vault_cancelled` and `funds_pulled` events for `ORBIT_CONTRACT_ID` via `getEvents`, resuming from the cursor stored in `reconciliation_state`. A `vault_cancelled` sets matching `active`/`past_due` subscriptions to `cancelled`; a `funds_pulled` sets `next_billing_date` to the pull's ledger timestamp plus the plan interval. The cursor is saved only after every event is applied.
-2. **State sweep**: calls `get_vault` (by simulation, no fees) for every `active`/`past_due` subscription older than `RECONCILE_GRACE_SECONDS`. A missing vault cancels the subscription; otherwise `next_billing_date` is realigned to `last_pull_timestamp + interval_seconds`. This catches drift whose events are already outside the RPC's retention window.
+1. **Event ingestion**: reads `vault_created`, `vault_cancelled`, `merchant_vault_cancelled` and `funds_pulled` events for `ORBIT_CONTRACT_ID` via `getEvents`, resuming from the cursor stored in `reconciliation_state`. A cancellation event sets matching `active`/`past_due`/`cancelling` subscriptions to `cancelled`; a `funds_pulled` sets `next_billing_date` to the pull's ledger timestamp plus the plan interval. Cancelled rows are never touched, and an event older than a subscription (from the vault a returning customer had before, #499) is ignored. The cursor is saved only after every event is applied.
+2. **State sweep**: calls `get_vault` (by simulation, no fees) for every `active`/`past_due`/`cancelling` subscription older than `RECONCILE_GRACE_SECONDS`. A missing vault cancels the subscription; otherwise `next_billing_date` is realigned to `last_pull_timestamp + interval_seconds` and `agreed_usdc_amount` to the vault's `amount_per_interval` (#500). This catches drift whose events are already outside the RPC's retention window.
+3. **Open vaults of cancelled subscriptions** (#501): every `cancelled` subscription, however old, whose vault is still open on-chain and not used by another open subscription of the wallet with that merchant is reported as `cancelled_subscription_vault_open`. Nothing is changed: the merchant closes the vault with `POST /subscriptions/:id/cancel`, or the customer in the portal. Set `RECONCILE_CHECK_CANCELLED_VAULTS=false` to skip this pass.
 
 Safety rules:
 
 - A failed or ambiguous lookup (RPC error, archived vault entry) is logged and never treated as a cancellation.
 - Every write takes the per-subscription billing lock, so the worker never races an in-flight `/submit-pull`; locked subscriptions are skipped and retried on the next run.
 
-Each discrepancy is logged as a JSON line with `event: "reconciliation.discrepancy"` and a `type` of `vault_missing_on_chain`, `next_billing_date_drift`, `untracked_vault` or `vault_archived`, plus the subscription id, source (`event` or `ledger_state`) and ledger/tx hash where known. Every run ends with a `reconciliation.run_completed` line carrying the metrics `events_ingested`, `subscriptions_checked`, `cancelled`, `billing_dates_updated`, `skipped_locked`, `discrepancies`, `errors` and `duration_ms`.
+Each discrepancy is logged as a JSON line with `event: "reconciliation.discrepancy"` and a `type` of `vault_missing_on_chain`, `next_billing_date_drift`, `untracked_vault`, `vault_archived`, `agreed_amount_drift` or `cancelled_subscription_vault_open`, plus the subscription id, source (`event` or `ledger_state`) and ledger/tx hash where known. Every run ends with a `reconciliation.run_completed` line carrying the metrics `events_ingested`, `subscriptions_checked`, `cancelled`, `billing_dates_updated`, `agreed_amounts_updated`, `skipped_locked`, `discrepancies`, `open_vaults_after_cancel`, `errors` and `duration_ms`.
 ### 6. GET /rates
 
 #### Purpose
@@ -721,6 +856,198 @@ Request body: `{ "signed_tx_xdr": "<base64 envelope>" }`. `tx_xdr` is also accep
 
 > **Behaviour change:** `/relay/sponsor-transaction` (#169) used to fee-bump any
 > transaction it was given, unauthenticated and unthrottled. It now enforces this policy.
+
+---
+
+### 8. Additional Merchant, Webhook, Profile, Simulation & Payroll Routes
+
+All authenticated routes below use `authenticateMerchant` (`Authorization: Bearer <API_KEY>`).
+
+#### `GET /api/rates`
+- **Auth**: Public
+- **Response (`200`)**: Cached Stellar asset rates payload (`cache_status`, `rate_source`, `fresh`, `rates`) with `Cache-Control: no-store`, `X-Rate-Cache`, `X-Rate-Cache-Status`, `X-Rate-Source`, and `X-Rate-Freshness` headers.
+- **Errors**: `500` on cache worker error.
+```bash
+curl http://localhost:3001/api/rates
+```
+
+#### `GET /audit-logs`
+- **Auth**: API key
+- **Query**: `merchant_id` (optional, must match key), `action`, `resource_type`, `start_date`, `end_date`, `limit`, `offset`
+- **Response (`200`)**: `{ "audit_logs": [...], "total": 10, "limit": 50, "offset": 0 }`
+- **Errors**: `400` invalid query, `403` merchant mismatch, `500` database error.
+```bash
+curl "http://localhost:3001/audit-logs?limit=20&offset=0" -H "Authorization: Bearer $API_KEY"
+```
+
+#### `POST /dunning/process`
+- **Auth**: API key
+- **Body**: `{ "merchant_id"?: "<uuid>" }`
+- **Response (`200`)**: Summary of processed past-due dunning retries for the authenticated merchant.
+- **Errors**: `403` merchant mismatch, `500` database error.
+```bash
+curl -X POST http://localhost:3001/dunning/process -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{}'
+```
+
+#### `POST /subscriptions/:id/recovery-link`
+- **Auth**: API key
+- **Response (`200`)**: Recovery link payload (`url`, `token`, `expiresAt`).
+- **Errors**: `404` subscription not found (including cross-merchant), `500` error.
+```bash
+curl -X POST http://localhost:3001/subscriptions/sub_123/recovery-link -H "Authorization: Bearer $API_KEY"
+```
+
+#### `POST /subscriptions/:id/cancel`
+- **Auth**: API key
+- **Body**: `{ "reason"?: "merchant_requested" }`
+- **Response (`200`)**: `{ "message": "Subscription cancelled successfully", "subscription": { ... } }`
+- **Errors**: `404` subscription not found, `500` error.
+```bash
+curl -X POST http://localhost:3001/subscriptions/sub_123/cancel -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{"reason":"customer_request"}'
+```
+
+#### `POST /subscriptions/:id/refund`
+- **Auth**: API key
+- **Body**: `{ "amount"?: 10000000, "reason"?: "Customer refund request", "prorated"?: false }`
+- **Response (`200`)**: `{ "message": "Refund processed successfully", "refund": { "subscription_id": "...", "amount": ..., "reason": "...", "prorated": false } }`
+- **Errors**: `404` subscription not found, `500` error.
+```bash
+curl -X POST http://localhost:3001/subscriptions/sub_123/refund -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{"amount":10000000,"prorated":true}'
+```
+
+#### `GET /subscriptions/:id/timeline`
+- **Auth**: API key
+- **Response (`200`)**: Ordered timeline of subscription creation and pull/audit events.
+- **Errors**: `404` subscription not found, `500` error.
+```bash
+curl http://localhost:3001/subscriptions/sub_123/timeline -H "Authorization: Bearer $API_KEY"
+```
+
+#### `PUT /webhooks/:id`
+- **Auth**: API key
+- **Body**: `{ "url"?: "https://...", "events"?: ["payment.settled"], "active"?: true, "signing_secret"?: "..." }`
+- **Response (`200`)**: `{ "message": "Webhook updated successfully", "webhook": { ... } }`
+- **Errors**: `400` validation error, `404` webhook not found, `500` error.
+```bash
+curl -X PUT http://localhost:3001/webhooks/wh_123 -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{"active":true}'
+```
+
+#### `DELETE /webhooks/:id`
+- **Auth**: API key
+- **Response (`200`)**: `{ "message": "Webhook deleted successfully" }`
+- **Errors**: `404` webhook not found, `500` error.
+```bash
+curl -X DELETE http://localhost:3001/webhooks/wh_123 -H "Authorization: Bearer $API_KEY"
+```
+
+#### `GET /webhooks/deliveries`
+- **Auth**: API key
+- **Query**: `merchant_id` (optional, must match key), `webhook_id`, `limit` (default `50`), `offset` (default `0`)
+- **Response (`200`)**: `{ "deliveries": [...], "total": 0, "limit": 50, "offset": 0 }`
+- **Errors**: `403` merchant mismatch, `500` error.
+```bash
+curl "http://localhost:3001/webhooks/deliveries?limit=25" -H "Authorization: Bearer $API_KEY"
+```
+
+#### `POST /webhooks/deliveries/:id/resend`
+- **Auth**: API key
+- **Response (`200`)**: `{ "message": "Webhook redelivered successfully", "delivery": { ... } }`
+- **Errors**: `404` delivery record not found, `500` error.
+```bash
+curl -X POST http://localhost:3001/webhooks/deliveries/del_123/resend -H "Authorization: Bearer $API_KEY"
+```
+
+#### `POST /webhooks/test`
+- **Auth**: API key
+- **Body**: `{ "event_type"?: "payment.settled", "merchant_id"?: "<uuid>" }`
+- **Response (`200`)**: `{ "message": "Test webhook event triggered", "dispatched_count": 1, "deliveries": [...] }`
+- **Errors**: `403` merchant mismatch, `500` error.
+```bash
+curl -X POST http://localhost:3001/webhooks/test -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{"event_type":"payment.settled"}'
+```
+
+#### `POST /webhooks/:id/rotate-secret`
+- **Auth**: API key
+- **Response (`200`)**: `{ "webhook": { "id": "...", "secret_rotated_at": "..." }, "signing_secret": "whsec_..." }` (`Cache-Control: no-store`).
+- **Errors**: `404` webhook not found, `500` error.
+```bash
+curl -X POST http://localhost:3001/webhooks/wh_123/rotate-secret -H "Authorization: Bearer $API_KEY"
+```
+
+#### `POST /webhooks/:id/verify`
+- **Auth**: API key
+- **Response (`200`)**: Endpoint verification result (`{ ok: true, ... }`).
+- **Errors**: `404` webhook not found, `502` endpoint verification failed, `500` error.
+```bash
+curl -X POST http://localhost:3001/webhooks/wh_123/verify -H "Authorization: Bearer $API_KEY"
+```
+
+#### `POST /webhooks/:id/backfill`
+- **Auth**: API key
+- **Body**: `{ "event_types"?: ["payment.settled"], "start_date"?: "<ISO>", "end_date"?: "<ISO>" }`
+- **Response (`200`)**: `{ "message": "Webhook backfill completed successfully", "total_events": 0, "replayed_count": 0, "deliveries": [] }`
+- **Errors**: `400` validation error, `404` webhook not found, `500` error.
+```bash
+curl -X POST http://localhost:3001/webhooks/wh_123/backfill -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{}'
+```
+
+#### `GET /api/verify/invoice/:invoiceId`
+- **Auth**: API key
+- **Response (`200`)**: `{ "invoice_id": "...", "merchant_address": "G...", "amount": ..., "verification_status": "...", "verification_hash": "<sha256>", "is_valid": true, "settled_at": "...", "settlement_transaction": "...", "verified_at": "..." }`
+- **Errors**: `404` invoice not found, `500` error.
+```bash
+curl http://localhost:3001/api/verify/invoice/inv_123 -H "Authorization: Bearer $API_KEY"
+```
+
+#### `GET /merchant/profile`
+- **Auth**: API key
+- **Response (`200`)**: `{ "merchant": { "id": "...", "name": "...", "wallet_address": "G...", "contract_id": "C...", "created_at": "...", ...branding } }`
+- **Errors**: `500` database error.
+```bash
+curl http://localhost:3001/merchant/profile -H "Authorization: Bearer $API_KEY"
+```
+
+#### `PATCH /merchant/profile`
+- **Auth**: API key
+- **Body**: `{ "name"?: "Acme", "contract_id"?: "C...", "logo_url"?: "https://...", "accent_color"?: "#..." }`
+- **Response (`200`)**: `{ "merchant": { ... } }`
+- **Errors**: `400` invalid brand profile, `503` primary DB unavailable, `500` error.
+```bash
+curl -X PATCH http://localhost:3001/merchant/profile -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{"name":"Orbit Demo"}'
+```
+
+#### `POST /simulate/quote`
+- **Auth**: Public (IP rate-limited via `RPC_PROXY_RATE_LIMIT_MAX`)
+- **Body**: `{ "transaction": "<base64 XDR>" }`
+- **Response (`200`)**: Soroban `simulateTransaction` result plus `"cached": true|false`.
+- **Errors**: `400` missing `transaction`, `502` RPC error, `503` RPC proxy unavailable.
+```bash
+curl -X POST http://localhost:3001/simulate/quote -H "Content-Type: application/json" -d '{"transaction":"AAAA..."}'
+```
+
+#### `GET /payroll/streams`
+- **Auth**: API key
+- **Response (`200`)**: `{ "streams": [{ "id": "...", "recipientLabel": "...", "tokenSymbol": "USDC", "ratePerSecond": 0.01, "startTime": 1700000000000, "endTime": 1702592000000, "withdrawnAmount": 0 }] }`
+- **Errors**: `500` database error.
+```bash
+curl http://localhost:3001/payroll/streams -H "Authorization: Bearer $API_KEY"
+```
+
+#### `POST /payroll/streams/claim`
+- **Auth**: API key
+- **Body**: `{ "stream_id": "<uuid>", "amount": 10.5, "sender_address": "G..." }`
+- **Response**: Submits/prepares a `withdraw_from_stream` transaction for the authenticated merchant's stream.
+- **Errors**: `400` invalid `amount` or `sender_address`, `404` stream not found, `503` relayer or `ORBIT_CONTRACT_ID` not configured.
+```bash
+curl -X POST http://localhost:3001/payroll/streams/claim -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -d '{"stream_id":"str_123","amount":10,"sender_address":"G..."}'
+```
+
+#### Modular Route Helpers (`register*Routes`)
+In addition to direct routes in `apps/backend/index.js`, modular domain routes are registered via:
+- `registerAnalyticsRoutes` (`analytics.js`) — `/analytics/*` (API key)
+- `registerPaymentLinkRoutes` (`payment-links.js`) — `/payment-links/*` (API key / public checkout)
+- `registerDevFundingRoutes` (`dev-faucet.js`) — `/api/dev/fund` (non-production testnet only)
+- `registerComplianceRoutes`, `registerOrganizationRoutes`, `registerInvoiceRoutes`, `registerPrivacyRoutes`, `registerUsageRoutes`, `registerCohortRoutes`, `registerNotificationTemplateRoutes`, `registerBalanceReminderRoutes`, `registerProofRoutes`, `registerSigningSessionRoutes`, `registerWebhookAlertRoutes`, `registerDunningWorkflowRoutes`, `registerCustomerPortalRoutes`, `registerFailureRecoveryRoutes`, `registerCouponRoutes`, `registerBillingResolutionRoutes`, `registerPayoutSplitRoutes`, `registerPriceIndexationRoutes`, `registerSnapshotRoutes`, `registerStorageHealthRoutes`, `registerIndexerRoutes`, `registerStripeBillingRoutes`, `registerExternalReconciliationRoutes`, `registerCredentialRoutes`, `registerHandoverRoutes`, `registerTransactionExportRoute`.
 
 ---
 
@@ -865,7 +1192,9 @@ The response provides the first-period discounted quote in raw USDC units or
 fiat major units and the promotion's calendar-month duration. Validating a
 code does **not** reserve a redemption. `POST /subscriptions` accepts optional
 `coupon_code`; the `redeem_coupon_subscription` Postgres function revalidates
-and atomically enforces redemption limits and creates the subscription.
+the coupon and creates the subscription as `pending_vault`. The redemption is
+counted, and its limit enforced, by `activate_coupon_subscription` once the vault
+is verified on-chain (#498), so a checkout without a vault never uses up a coupon.
 
 Migration: run `apps/backend/coupons-migration.sql` in the Supabase SQL editor
 on existing databases. The same schema is appended to `schema.sql` for fresh
@@ -915,14 +1244,14 @@ surface, generated from the canonical ABI at
 
 ```bash
 cd apps/backend
-npm run inspect-contract        # optional: verify ABI against a compiled WASM
+npm run inspect-contract        # rebuild the ABI from the compiled contract WASM
 npm run generate:contract-sdk   # rewrite packages/contract-sdk/src/generated
 ```
 
-`inspect-contract` uses the `stellar` CLI to compare the ABI with the exported
-WASM functions when a compiled contract is present, and falls back to the
-checked-in ABI with a warning otherwise (so generation works without a Rust
-toolchain). `generate:contract-sdk` emits the typed `OrbitContractClient`, the
+`inspect-contract` reads the interface spec embedded in the WASM and fails if the
+contract has not been built. `generate:contract-sdk` alone works from the
+checked-in ABI, without a Rust toolchain. Contract CI runs both and fails if the
+committed files are out of date. `generate:contract-sdk` emits the typed `OrbitContractClient`, the
 `*Input` interfaces and the ScVal codecs, and mirrors the ABI into the package.
 Commit the regenerated file with any ABI change. See
 [`packages/contract-sdk/README.md`](../../packages/contract-sdk/README.md) for
@@ -946,48 +1275,92 @@ Routes (all API-key authenticated):
 | `PATCH` | `/payout-splits/:id` | Update a rule's `percentage_basis_points`, `label` or `is_active`. |
 | `DELETE` | `/payout-splits/:id` | Deactivate a rule. |
 | `GET` | `/payout-distributions` | List recorded distributions and their forward status. |
-| `POST` | `/payout-distributions/reconcile` | Retry `pending` forwards and settle them against the chain. |
+| `POST` | `/payout-distributions/reconcile` | Retry failed, pending and unconfirmed forwards and settle them against the chain. |
 
 Allocation runs when a pull settles (`applyPullOutcome` SUCCESS path, shared by
-`/submit-pull` and `/relay/submit-pull`). Shares are computed with integer math
-and any rounding remainder is awarded to the largest share, so the distributions
-always sum to the settled amount and no dust is left behind. Each distribution is
-recorded before it is forwarded, so a failed transfer becomes a retryable
-`pending` row rather than a lost payout. On-chain transfers are signed by
-`SPLIT_RELAYER_SECRET_KEY` (or `RELAYER_SECRET_KEY`) using the token in
-`SPLIT_TOKEN_CONTRACT_ID` (or `USDC_CONTRACT_ID`); when neither is configured the
-distributions are still recorded as `pending` for manual reconciliation.
+`/submit-pull` and `/relay/submit-pull`). Each partner's share is rounded down and
+the merchant keeps the rest: a 3000 bps split of 100 USDC pays the partner 30 and
+leaves 70 with the merchant (#495). Only when the splits add up to exactly 100% is
+the rounding remainder given to the largest share, so the full amount is
+distributed.
+
+Shares move with the token's `transfer_from`, signed by `SPLIT_RELAYER_SECRET_KEY`
+(or `RELAYER_SECRET_KEY`) as the spender, using the token in
+`SPLIT_TOKEN_CONTRACT_ID` (or `USDC_CONTRACT_ID`). The merchant must approve that
+account once: `approve(merchant, <split relayer>, amount, live_until_ledger)`.
+Merchants that split revenue on-chain with the contract's `set_revenue_splits` are
+skipped (status `skipped`), because the contract already paid their partners
+during the pull.
+
+Each distribution is recorded before it is forwarded, and the signed
+transaction's hash is stored before it is submitted. Failed, pending and
+unconfirmed distributions are retried every `PAYOUT_SPLIT_RETRY_INTERVAL_MS` (and
+by `POST /payout-distributions/reconcile`). A stored hash is checked on-chain
+first and resent only if it failed or its time bounds have expired, and every
+attempt is claimed with a compare-and-swap, so a distribution is never paid twice.
+When no key is configured the distributions stay `pending`.
+
+Migration `20261222000000_payout_split_retries_and_corrections.sql` corrects rows
+stored by the old allocation: unpaid rows get the right amount (the old one is kept
+in `original_amount_usdc_units`), and rows that were already sent record the excess
+in `overpaid_usdc_units`, listed by the `payout_distribution_overpayments` view.
 
 Migration: run `apps/backend/migrations/160-payout-splits.sql` on existing
 databases (also appended to `schema.sql`).
 
-## Recurring plan price indexation (#164)
+## Recurring plan price indexation (#164, #500)
 
-Scheduled plan price changes let a merchant raise a plan's price and have it
-applied to existing subscribers on a future date, with a configurable advance
-notice. Schedules carry an `effective_date`, an `advance_notice_days` window and
-the new `new_usdc_amount` (optionally `new_price_amount`).
+A merchant can schedule a new price for a plan. What a customer pays is fixed in
+their on-chain vault (`pull_funds` charges the vault's `amount_per_interval`), so
+an existing subscriber pays the new price only after signing new vault terms.
+Nobody is charged more without approving it.
 
-Routes:
+A schedule carries the `effective_date`, `advance_notice_days` (default 30), the
+`new_usdc_amount` (optionally `new_price_amount`) and `non_response_action`: what
+happens to a customer who does not answer, `keep_old_price` (default) or `cancel`.
+An effective date earlier than the notice period allows is refused
+(`400 notice_too_short`).
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/plans/:id/price-schedules` | API key | List a plan's scheduled changes. |
-| `POST` | `/plans/:id/price-schedules` | API key | Schedule a change. |
-| `DELETE` | `/price-schedules/:id` | API key | Cancel a `scheduled`/`notified` change. |
-| `POST` | `/price-schedules/process` | API key | Run the notice/apply pass once (also useful in tests). |
-| `POST` | `/price-reauthorizations/:token/authorize` | Public | Subscriber accepts the updated allowance terms. |
+| `POST` | `/plans/:id/price-schedules` | API key | Schedule a change. Inside the notice window, subscribers are notified at once. |
+| `DELETE` | `/price-schedules/:id` | API key | Withdraw a `scheduled`/`notified` change; open approval links stop working. |
+| `POST` | `/price-schedules/process` | API key | Run the pipeline once for the caller's own schedules. |
+| `GET` | `/price-reauthorizations/:token` | Public (token) | What the approval page shows: old and new price, date, deadline, whether signing is open. |
+| `POST` | `/price-reauthorizations/:token/prepare` | Public (token) | The two unsigned transactions: the token allowance for the new amount, then `update_vault_terms`. |
+| `POST` | `/price-reauthorizations/:token/authorize` | Public (token) | Records the approval once `get_vault` shows the new amount; optional `{ "tx_hash" }` (`202` while it is unconfirmed, `422` if it failed). |
 
-A background worker (also started from `index.js`, interval
-`PRICE_INDEXATION_INTERVAL_MS`, default 15 min) first notifies every active
-subscriber inside the notice window by minting a one-click re-authorization link
-(`plan_price_reauthorizations`), then applies schedules whose effective date has
-arrived by updating the plan price and emitting a `plan.price_changed` webhook.
-Notices always run before applies, so a change can never take effect without
-having been announced. Applying a schedule is idempotent and audited.
+The pipeline (worker started from `index.js`, every `PRICE_INDEXATION_INTERVAL_MS`, default 15 min):
 
-Migration: run `apps/backend/migrations/164-plan-price-indexation.sql` on
-existing databases (also appended to `schema.sql`).
+1. **Notice.** When a change enters its notice window, each open subscription gets a
+   request (`plan_price_reauthorizations`) and a link to the approval page,
+   `${FRONTEND_URL}/price-change/<token>`. The link is emailed when the
+   subscription's metadata has an address (`email` or `customer_email`; Resend,
+   SendGrid or SMTP as for receipts), and every link is in the
+   `plan.price_change_upcoming` webhook for the others.
+2. **Approval.** The customer signs on the approval page. The request becomes
+   `authorized`, and the subscription's `agreed_usdc_amount` the new price, only
+   when `get_vault` returns the new amount. Signing opens once the next payment at
+   the old price falls on or after the effective date, so approving early never
+   raises an earlier payment. A vault that also pays for another plan of the same
+   merchant (#481) is not changed (`409 shared_vault`).
+3. **Effective date.** The plan's price changes, for new subscribers
+   (`plan.price_changed`, with the ids of approved and pending subscriptions).
+4. **Deadline.** Requests still pending 7 days after the effective date expire
+   (`plan.price_change_expired`). With `keep_old_price` the customer keeps paying
+   the old price. With `cancel` the subscription moves to `cancelling` (pulls stop)
+   and the merchant closes the vault with `POST /subscriptions/:id/cancel`. A
+   customer who got less than the full notice, for example because the worker was
+   down, is never cancelled.
+
+`subscriptions.agreed_usdc_amount` is what each subscriber pays. MRR
+(`merchant_analytics_overview`, the unified billing summary, MRR proofs), settled
+amounts and refunds use it rather than the plan's current price, and the
+reconciler keeps it equal to the vault (`agreed_amount_drift`).
+
+Migrations: `164-plan-price-indexation.sql` (already in `schema.sql`) and
+`migrations/20261220000200_price_change_consent.sql`.
 
 ## Database migrations and schema guard (#157)
 
@@ -1063,8 +1436,12 @@ Credentials are EdDSA (Ed25519) JWTs with claims `sub` (an HMAC pseudonym of the
 wallet, different per merchant), `merchant_id`, `plan_tier` and `valid_until`
 (never past the next billing date). Verification checks the signature, expiry,
 the revocation list (`credential_revocations`, cached in memory) and that the
-subscription is still active. Cancelling a subscription revokes its credentials
-immediately.
+subscription is `active` or `pending_pull` (a billing run in progress).
+Cancelling a subscription revokes its credentials immediately.
+
+Verification is read-only. In any other state, such as `past_due`, it returns
+`{ valid: false, reason: "subscription_inactive", subscription_status }`, and the
+credential works again if the subscription recovers before it expires.
 
 `credential-verifier.js` is a dependency-free helper services can copy:
 `verifyCredentialToken(token, { jwks })` checks authenticity and expiry offline,
@@ -1113,15 +1490,13 @@ A background poller (every `RPC_LAG_POLL_INTERVAL_MS`, 10s by default) asks the 
 
 ## Testnet Dev Funding
 
-Outside production, `POST /api/dev/fund` bootstraps a testnet account in one call. Friendbot funding is retried on transient errors, and an already-funded account is not an error. Before adding the USDC trustline, the helper checks that the asset exists and skips the trustline if the account already has it:
+The faucet route is disabled unless `ORBIT_ENABLE_DEV_FAUCET=true` and the backend is configured for Stellar Testnet. It is never registered in production, and requests are limited per IP and address. Friendbot funding is retried on transient errors, and an already-funded account is not an error. The route accepts only a public address; it never receives or returns wallet secrets. After funding, it returns an unsigned trustline transaction for the connected wallet to sign:
 
 ```bash
-# Fund an account you control and add the USDC trustline
-curl -X POST localhost:3001/api/dev/fund -H 'Content-Type: application/json' -d '{"secret_key":"S..."}'
-# Fund only (a trustline must be signed by the account's secret)
+# Enable the faucet in a local testnet environment before starting the API:
+# ORBIT_ENABLE_DEV_FAUCET=true
+# Fund an account you control; the dashboard signs and submits the trustline
 curl -X POST localhost:3001/api/dev/fund -H 'Content-Type: application/json' -d '{"public_key":"G..."}'
-# Generate, fund and return a new keypair
-curl -X POST localhost:3001/api/dev/fund -H 'Content-Type: application/json' -d '{}'
 ```
 
-The route is not registered when `NODE_ENV=production`, it re-checks `NODE_ENV` on every request, and it refuses to run when `STELLAR_NETWORK_PASSPHRASE` is not the testnet passphrase. The helpers `fundTestnetAccount(publicKey)` and `ensureUsdcTrustline(keypair)` are exported from `dev-faucet.js` for scripts and tests.
+The response contains the unsigned `transaction_xdr` under `trustline`; only the wallet should sign and submit it. The helpers `fundTestnetAccount(publicKey)` and `prepareUsdcTrustline(publicKey)` are exported from `dev-faucet.js` for scripts and tests.
