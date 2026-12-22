@@ -33,6 +33,12 @@ VITE_SOROBAN_RPC_URL=https://soroban-testnet.stellar.org
 VITE_STELLAR_NETWORK_PASSPHRASE=Test SDF Network ; September 2015
 ```
 
+## Build output (`dist/`)
+
+`npm run build` writes the widget bundle (`dist/orbit-checkout.js` plus code-split chunks) to `packages/checkout-widget/dist/`. That directory is a build artifact and is **not committed** to git: the root `.gitignore` ignores `dist/` everywhere, and no files under `packages/checkout-widget/dist/` are tracked in the repo. Run `npm run build` locally whenever you need the bundle; merchants embed a built or published bundle, not a committed copy.
+
+CI covers this package: `.github/workflows/widget.yml` runs `npm ci`, `npm test`, and `npm run build` on pushes to `main` and on pull requests that touch `packages/checkout-widget/**`. Use Node 22 (the same version as the frontend workflow). Vite 8 requires Node `^20.19.0 || >=22.12.0`, and the test suite uses ES module syntax that older Node versions reject without `"type": "module"` in `package.json`.
+
 ## Props
 
 | Prop | Default | Description |

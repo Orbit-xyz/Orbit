@@ -1617,6 +1617,13 @@ customClasses = {},
         );
       }
 
+      // #299 + #368: with a promo, the vault and allowance follow the discounted
+      // schedule; with a setup fee, initial authorization also includes it.
+      const baseAuthTerms = promoAuthorization(planToUse, appliedCoupon);
+      const authTerms = {
+        ...baseAuthTerms,
+        amount: initialAuthAmountWithSetupFee(baseAuthTerms.amount, setupFee),
+      };
       // #368: the vault charges its amount every cycle, so a one-time fee cannot be folded
       // into it. Refuse rather than overcharge until create_vault_with_setup_fee is wired in.
       if (normalizeSetupFee(setupFee) > 0) {
